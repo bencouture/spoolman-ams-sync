@@ -1,3 +1,5 @@
+import { accounts } from './accounts.js'
+import { admin } from './admin.js'
 import { cloudApi, track } from './cloud.js'
 import dgram from 'node:dgram'
 import http from 'node:http'
@@ -32,7 +34,7 @@ export function announcement(message) {
 }
 
 export function printer(host, serial, code, receive, tls = {}, cloud) {
-  const report = cloud && track(serial, cloud.api, receive, error => failure('tasks', error, serial))
+  const report = cloud && track(serial, cloud.api, receive, error => { cloud.missing?.(); failure('tasks', error, serial) })
   const client = mqtt.connect({
     host, protocol: 'mqtts', port: 8883,
     username: 'bblp', password: code, reconnectPeriod: 15000,
@@ -46,29 +48,34 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
       }
     }), ...tls
   })
-  let timer, flags
+  let timer, flags, closed = false
   function refresh() {
     client.publish('device/' + serial + '/request', JSON.stringify({
       pushing: { sequence_id: '0', command: 'pushall' }
     }))
   }
-  client.on('error', error => failure('mqtt', error, host))
+  client.on('error', error => {
+    if ([4, 5, 134, 135].includes(error.code)) cloud?.rejected?.()
+    failure('mqtt', Error('Broker connection failed'), host)
+  })
   client.on('connect', () => {
+    if (closed) return
     client.subscribe('device/' + serial + '/report', (error, grants) => {
       if (error || grants?.[0]?.qos === 128) {
-        failure('subscribe', error ?? Error('Subscription refused'), host)
+        failure('subscribe', Error('Subscription refused'), host)
         client.stream.destroy()
         return
       }
-      if (!client.connected) return
+      if (closed || !client.connected) return
       log('connected', { host, serial })
       connected.inc()
+      cloud?.status?.(true)
       refresh()
       timer = setInterval(refresh, 60000)
     })
   })
   client.on('message', (topic, payload) => {
-    if (topic !== 'device/' + serial + '/report') return
+    if (closed || topic !== 'device/' + serial + '/report') return
     try {
       const data = JSON.parse(payload)?.print
       if (Number.isInteger(data?.home_flag)) flags = data.home_flag
@@ -85,7 +92,7 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
         }
       }
       report?.(data, entries)
-    } catch (error) { failure('report', error, host) }
+    } catch { failure('report', Error('Invalid printer report'), host) }
   })
   client.on('close', () => {
     flags = undefined
@@ -93,17 +100,23 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
     clearInterval(timer)
     timer = undefined
     connected.dec()
+    cloud?.status?.(false)
     log('disconnected', { host })
   })
-  return () => client.endAsync(true)
+  return () => {
+    closed = true
+    return client.endAsync(true)
+  }
 }
 
 export function start(env, dial = printer) {
   const controller = new AbortController()
   const token = env.BAMBU_TOKEN
   if (env.BAMBU_REGION && !['cn', 'global'].includes(env.BAMBU_REGION)) throw Error('Invalid region')
-  const sync = inventory(env.SPOOLMAN_URL, controller.signal, !!token)
-  if (token && (env.BAMBU_HOST || env.BAMBU_ACCESS_CODE || env.BAMBU_ACCESS_CODES))
+  const managed = !!env.ADMIN_ORIGIN
+  if (managed && token) throw Error('Choose managed or static credentials')
+  const sync = inventory(env.SPOOLMAN_URL, controller.signal, managed || !!token)
+  if ((managed || token) && (env.BAMBU_HOST || env.BAMBU_ACCESS_CODE || env.BAMBU_ACCESS_CODES))
     throw Error('Choose cloud or local mode')
   const codes = JSON.parse(env.BAMBU_ACCESS_CODES || '{}')
   if (!codes || typeof codes !== 'object' || Array.isArray(codes) ||
@@ -116,14 +129,16 @@ export function start(env, dial = printer) {
   let running, stopping = false
   // One writer across all printers. Keep only the newest queued reading per UUID.
   async function drain() {
-    for (const [id, { item, context, key }] of pending) {
+    for (const [id, { item, context, key, source }] of pending) {
       pending.delete(id)
+      if (source && printers.get(context.serial) !== source) continue
       const uuid = item.uuid
       try {
         const result = await sync(item)
         recently.set(uuid, { key, until: Date.now() + 55000 })
         synced.inc({ action: result.action })
         last.set(Date.now() / 1000)
+        if (source && printers.get(context.serial) === source) source.owner.lastSync = Date.now()
         if (result.used) consumed.inc(result.used)
         if (['created', 'updated'].includes(result.action)) log(result.action, { ...context, ...result })
       } catch (error) {
@@ -132,19 +147,56 @@ export function start(env, dial = printer) {
     }
     running = undefined
   }
-  function receive(item, context) {
+  function receive(item, context, source) {
     if (stopping) return
     const key = JSON.stringify(item)
     const previous = recently.get(item.uuid)
     if (previous?.key === key && previous.until > Date.now()) return
-    pending.set(item.uuid + '/' + (item.usage?.id || ''), { item, context, key })
+    pending.set(item.uuid + '/' + (item.usage?.id || ''), { item, context, key, source })
     running ??= drain()
   }
 
   const sockets = []
   const printers = new Map()
-  let discovery
-  if (token) {
+  let discovery, scheduler, manager, web
+  function reconcile() {
+    const owners = new Map()
+    const sorted = [...manager.entries.values()].sort((a, b) => a.row.id.localeCompare(b.row.id))
+    for (const a of sorted) {
+      if (manager.suspended(a.row)) continue
+      for (const id of a.info?.ids || []) {
+        if (!owners.has(id) || printers.get(id)?.owner.row.id === a.row.id) owners.set(id, a)
+      }
+    }
+    for (const [id, p] of printers) {
+      if (owners.get(id) === p.owner) continue
+      printers.delete(id)
+      p.stop()
+    }
+    for (const [id, owner] of owners) {
+      if (printers.has(id)) continue
+      const p = { owner, connected: false }
+      printers.set(id, p)
+      const live = () => !stopping && printers.get(id) === p && !manager.suspended(owner.row)
+      const { host, username, password } = owner.info
+      p.stop = dial(host, id, password, (item, context) => {
+        if (live()) receive(item, context, p)
+      }, {}, {
+        username, api: { tasks: owner.api.tasks, matched: () => { p.missing = false } },
+        status: up => { p.connected = up },
+        missing: () => { p.missing = true },
+        rejected: () => { if (live()) manager.renew(owner) }
+      })
+    }
+  }
+  if (managed) {
+    manager = accounts(env, reconcile, log)
+    web = admin(env, manager, printers)
+    manager.tick()
+    manager.discover()
+    discovery = setInterval(manager.discover, 120000)
+    scheduler = setInterval(manager.tick, 1000)
+  } else if (token) {
     const api = cloudApi(token, env.BAMBU_REGION, controller.signal)
     async function discover() {
       try {
@@ -200,11 +252,14 @@ export function start(env, dial = printer) {
   server.on('error', error => failure('metrics', error))
   server.listen(Number(env.METRICS_PORT ?? 9464), () => log('listening', { port: server.address().port }))
   return {
-    server,
+    server, admin: web?.server,
     async stop() {
       log('stopping')
       stopping = true
       clearInterval(discovery)
+      clearInterval(scheduler)
+      web?.stop()
+      manager?.stop()
       pending.clear()
       for (const socket of sockets) socket.close()
       server.close()

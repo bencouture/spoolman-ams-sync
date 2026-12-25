@@ -1,29 +1,81 @@
-// Cloud task weights and cumulative progress follow SpoolmanSync's usage/session.ts.
-export function cloudApi(token, region, signal) {
+export class CloudError extends Error {
+  constructor(message, status = 0, retry = 0) {
+    super(message)
+    this.status = status
+    this.retry = retry
+  }
+}
+
+async function request(region, signal, path, body, headers = {}, site = false) {
   const domain = region === 'cn' ? 'bambulab.cn' : 'bambulab.com'
-  async function get(path) {
-    const response = await fetch('https://api.' + domain + '/v1/' + path, {
+  const base = site ? 'https://' + domain + '/api/' : 'https://api.' + domain + '/v1/'
+  try {
+    const response = await fetch(base + path, {
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
       headers: {
-        Authorization: 'Bearer ' + token, Accept: 'application/json',
-        'X-BBL-Client-Type': 'homeautomation', 'X-BBL-Client-Version': '01.00.00.00'
+        Accept: 'application/json', 'Content-Type': 'application/json',
+        'X-BBL-Client-Type': 'homeautomation', 'X-BBL-Client-Version': '01.00.00.00', ...headers
       },
       redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(12000)])
     })
+    const { status } = response
     if (!response.ok) {
       await response.body?.cancel()
-      throw Error('Bambu Cloud ' + path + ' returned ' + response.status)
+      const after = response.headers.get('retry-after')
+      const retry = /^\d+$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after)
+      throw new CloudError(status === 429 ? 'Rate limited' : 'Bambu Cloud returned ' + status, status, retry || 0)
     }
-    return response.json()
+    if (site) {
+      await response.body?.cancel()
+      const name = path === 'csrf' ? 'bbl_csrf_token=' : 'token='
+      const cookie = response.headers.getSetCookie().find(c => c.startsWith(name))
+      return cookie?.split(';')[0].slice(name.length)
+    }
+    if (status === 204) return {}
+    const data = await response.json()
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SyntaxError()
+    return data
+  } catch (error) {
+    if (error instanceof CloudError) throw error
+    const failure = new CloudError(error instanceof SyntaxError ? 'Invalid provider response' :
+      error.name === 'TimeoutError' ? 'Provider timed out' : 'Provider unavailable')
+    failure.beforeSend = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.cause?.code)
+    throw failure
   }
+}
 
+export function auth(region, signal, action, body) {
+  return request(region, signal, 'user-service/user/' + action, body)
+}
+
+export async function authenticator(region, signal, tfaKey, tfaCode) {
+  const csrf = await request(region, signal, 'csrf', undefined, {}, true)
+  if (!csrf) throw new CloudError('Provider verification unavailable')
+  const accessToken = await request(region, signal, 'sign-in/tfa', { tfaKey, tfaCode },
+    { 'x-bbl-csrf-token': csrf, Cookie: 'bbl_csrf_token=' + csrf }, true)
+  if (!accessToken) throw new CloudError('Challenge failed', 400)
+  return { accessToken }
+}
+
+export function cloudApi(token, region, signal, rejected = () => {}) {
+  async function get(path) {
+    try {
+      return await request(region, signal, path, undefined, { Authorization: 'Bearer ' + token })
+    } catch (error) {
+      if ([401, 403].includes(error.status)) rejected(path.endsWith('/tasks'))
+      throw error
+    }
+  }
   let cached, expires = 0
   return {
     async account() {
       const { devices } = await get('iot-service/api/user/bind')
       const { uid } = await get('design-user-service/my/preference')
-      if (!Array.isArray(devices) || !/^\d+$/.test(uid)) throw Error('Invalid Bambu account response')
+      if (!Array.isArray(devices) || devices.some(d => !/^[A-Z0-9]{15}$/i.test(d?.dev_id)) ||
+          !(typeof uid === 'string' || Number.isSafeInteger(uid)) || !/^\d+$/.test(uid))
+        throw new CloudError('Invalid Bambu account response')
       return {
-        ids: devices.map(device => device.dev_id),
+        uid: String(uid), ids: devices.map(device => device.dev_id.toUpperCase()),
         host: region === 'cn' ? 'cn.mqtt.bambulab.com' : 'us.mqtt.bambulab.com',
         username: 'u_' + uid, password: token
       }
@@ -32,7 +84,7 @@ export function cloudApi(token, region, signal) {
       if (Date.now() >= expires) {
         expires = Date.now() + 30000
         cached = get('user-service/my/tasks').then(data => {
-          if (!Array.isArray(data.hits)) throw Error('Invalid Bambu task list')
+          if (!Array.isArray(data.hits)) throw new CloudError('Invalid Bambu task list')
           return data.hits
         })
       }
@@ -81,7 +133,8 @@ export function track(serial, api, receive, fail) {
         if (key && Number.isFinite(row.weight) && row.weight > 0 && row.weight <= 10000)
           weights.set(key, (weights.get(key) || 0) + row.weight)
       }
-      if (!weights.size) return
+      if (!weights.size) return fail(Error('No usable AMS weights'))
+      api.matched?.()
       current.weights = weights
       current.id = serial + '-' + current.ids[0]
       apply()

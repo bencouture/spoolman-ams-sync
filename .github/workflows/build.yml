@@ -14,12 +14,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: docker build -t sync .
-      - name: Verify metrics and graceful shutdown
-        run: |
-          docker run -d --name smoke -p 127.0.0.1:9464:9464 -e SPOOLMAN_URL=http://spoolman:8000 sync
-          curl -fsS --retry 5 --retry-all-errors --retry-delay 1 127.0.0.1:9464/metrics | grep ams_connected_printers
-          docker stop smoke
-          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
+      - name: Verify admin setup, persistent restart, metrics and graceful shutdown
+        run: sh .github/smoke.sh
   publish:
     concurrency: publish-main
     needs: test

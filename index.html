@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Accounts · Spoolman AMS Sync</title>
+<link rel="stylesheet" href="/ui.css">
+<script type="module" src="/ui.js"></script>
+<header><strong><span aria-hidden="true">◉</span> Spoolman AMS Sync</strong><button hidden id="logout">Lock</button></header>
+<main>
+<form id="unlock" hidden>
+<h1>Operator sign-in</h1>
+<label>Operator secret<input name="secret" type="password" autocomplete="current-password" required></label>
+<button>Unlock accounts</button>
+</form>
+<section id="dashboard" hidden>
+<div class="row"><h1>Cloud accounts</h1><button id="add">Add Bambu account</button></div>
+<p id="problem" role="alert"></p>
+<div id="cards"></div>
+</section>
+<form hidden id="login">
+<h1>Add Bambu account</h1>
+<label>Region<select name="region"><option value="global">Global</option><option value="cn">Mainland China</option></select></label>
+<label>Display name (optional)<input name="name" maxlength="60" autocomplete="off"></label>
+<label>Bambu account<input name="account" autocomplete="username" required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button>Sign in</button> <button type="button" class="cancel">Cancel</button>
+</form>
+<form hidden id="verify">
+<h1>Verify sign-in</h1>
+<label><span id="prompt"></span><input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+<button>Verify</button> <button type="button" id="resend">Resend code</button> <button type="button" class="cancel">Cancel</button>
+</form>
+<p id="notice" role="status"></p>
+</main>
+</html>
