@@ -131,6 +131,7 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
   execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
     '-subj','/CN=' + serial,'-keyout','key','-out','cert'], { cwd: dir, stdio: 'ignore' })
   const cert = readFileSync(dir + '/cert')
+  let deny = false
   const broker = tls.createServer({ cert, key: readFileSync(dir + '/key') }, socket => {
     const packets = parser()
     socket.on('data', chunk => packets.parse(chunk))
@@ -143,7 +144,7 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
         send({ cmd: 'connack', returnCode: 0 })
       } else if (p.cmd === 'subscribe') {
         assert.equal(p.subscriptions[0].topic, 'device/' + serial + '/report')
-        send({ cmd: 'suback', messageId: p.messageId, granted: [0] })
+        send({ cmd: 'suback', messageId: p.messageId, granted: [deny ? 128 : 0] })
       } else if (p.cmd === 'publish') {
         assert.equal(p.topic, 'device/' + serial + '/request')
         assert.equal(JSON.parse(p.payload).pushing.command, 'pushall')
@@ -168,6 +169,22 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
   const metrics = await (await fetch(url + '/metrics')).text()
   assert.match(metrics, /ams_connected_printers 1/)
   assert.match(metrics, /ams_errors_total\{source="report"\} 1/)
+
+  deny = true
+  const stop = printer(host, serial, 'test-code', () => assert.fail('Denied subscription'), {
+    ca: cert, port: broker.address().port
+  })
+  try {
+    for (let i = 0; i < 50; i++) {
+      const snapshot = await (await fetch(url + '/metrics')).text()
+      if (snapshot.includes('source="subscribe"')) break
+      await delay(20)
+    }
+    assert.match(await (await fetch(url + '/metrics')).text(), /source="subscribe"/)
+  } finally {
+    await stop()
+  }
+
 })
 
 test('SIGTERM stops discovery cleanly', { timeout: 5000 }, async t => {

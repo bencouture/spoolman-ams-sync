@@ -17,10 +17,11 @@ jobs:
       - name: Verify metrics and graceful shutdown
         run: |
           docker run -d --name smoke -p 127.0.0.1:9464:9464 -e SPOOLMAN_URL=http://spoolman:8000 sync
-          curl -fsS --retry 5 --retry-connrefused localhost:9464/metrics | grep ams_connected_printers
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 1 127.0.0.1:9464/metrics | grep ams_connected_printers
           docker stop smoke
           test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
   publish:
+    concurrency: publish-main
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
