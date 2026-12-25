@@ -1,0 +1,18 @@
+{
+  "name": "spoolman-ams-sync",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "start": "node main.js",
+    "test": "node --test --experimental-test-coverage"
+  },
+  "dependencies": {
+    "@bencouture/bambu-filaments": "1.0.2",
+    "@prometheus-io/client": "0.16.1",
+    "mqtt": "5.18.1"
+  },
+  "devDependencies": {
+    "mqtt-packet": "9.0.2"
+  }
+}

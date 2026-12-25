@@ -1,0 +1,222 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import tls from 'node:tls'
+import { once } from 'node:events'
+import { execFileSync, spawn } from 'node:child_process'
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parser, generate } from 'mqtt-packet'
+import { identify, inventory } from '../inventory.js'
+import { announcement, printer, start } from '../service.js'
+
+const uuid = '12345678901234567890123456789012'
+const serial = '01P123456789012'
+const tray = { tray_uuid: uuid, tray_id_name: 'A01-B6', tray_weight: '750', remain: 80 }
+const item = identify(tray, 128)
+const host = '127.0.0.1'
+
+test('RFID, family, variant, RGB, capacity and sensor validation', () => {
+  assert.deepEqual(item, { uuid, name: 'PLA Matte', material: 'PLA', weight: 750,
+    color: '042F56', percent: 80, grams: undefined })
+  for (const id of [undefined, 1, '', 'unavailable', '0'.repeat(32), 'x'.repeat(32)])
+    assert.equal(identify({ tray_uuid: id }), undefined)
+  const raw = identify({ ...tray, tray_info_idx: 'GFA19', tray_color: '#aabbccFF',
+    tray_weight: '-1', remain_g: '21.2' }, 0)
+  assert.equal(raw.name, 'PLA Pure')
+  assert.equal(raw.color, 'AABBCC')
+  assert.equal(raw.weight, undefined)
+  assert.equal(raw.percent, undefined)
+  assert.equal(raw.grams, 21.2)
+  for (const remain of [true, null, '', -1, 101, Infinity])
+    assert.equal(identify({ ...tray, remain }, 128).percent, undefined)
+})
+
+test('only accepts Bambu announcements and valid config', () => {
+  const packet = 'NOTIFY * HTTP/1.1\r\nNT: urn:bambulab-com:device:3dprinter:1\r\nUSN: ' + serial + '\r\n'
+  assert.equal(announcement(packet), serial)
+  assert.equal(announcement(packet.replace('NT:', 'ST:')), serial)
+  assert.equal(announcement(packet.replace('bambu', 'other')), undefined)
+  assert.equal(announcement(packet.replace(serial, 'bad')), undefined)
+  assert.throws(() => start({ SPOOLMAN_URL: 'file:///foo' }))
+  assert.throws(() => start({ SPOOLMAN_URL: 'http://local', BAMBU_HOST: host }))
+  assert.throws(() => start({ SPOOLMAN_URL: 'http://local', BAMBU_ACCESS_CODES: '{"bad":12}' }))
+})
+
+async function spoolman(t) {
+  const db = { spool: [], vendor: [], filament: [], fields: [], writes: [] }
+  const server = http.createServer(async (req, res) => {
+    const path = req.url.slice('/api/v1/'.length)
+    const [table, id] = path.split('/')
+    if (db.fail === path) return res.writeHead(503).end()
+    if (req.method === 'GET') {
+      const list = path === 'field/spool' ? db.fields :
+        path === 'spool?allow_archived=true' ? db.spool : db[table]
+      return res.end(JSON.stringify(list))
+    }
+    let text = ''
+    for await (const chunk of req) text += chunk
+    const body = JSON.parse(text)
+    db.writes.push(path)
+    if (path === 'field/spool/tag') {
+      db.fields.push({ ...body, key: 'tag' })
+      return res.end('[]')
+    }
+    if (req.method === 'PATCH') {
+      const spool = db.spool.find(s => s.id === Number(id))
+      return res.end(JSON.stringify(Object.assign(spool, body)))
+    }
+    const record = { ...body, id: db[table].length + 1 }
+    if (table === 'filament') record.vendor = db.vendor[body.vendor_id - 1]
+    db[table].push(record)
+    if (db.lost === path) return res.destroy()
+    res.end(JSON.stringify(record))
+  })
+  server.listen(0, host)
+  await once(server, 'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  db.url = 'http://' + host + ':' + server.address().port
+  db.sync = inventory(db.url, new AbortController().signal)
+  return db
+}
+
+test('create, reload, reuse Bambu filament, move, consume to zero, archive and duplicates', async t => {
+  const db = await spoolman(t)
+  db.vendor.push({ id: 1, name: 'Other' })
+  db.filament.push({ ...item, color_hex: item.color, vendor: db.vendor[0], id: 1 })
+  assert.deepEqual(await db.sync(item), { action: 'created', id: 1, grams: 600 })
+  assert.deepEqual(db.writes, ['field/spool/tag', 'vendor', 'filament', 'spool'])
+  const [s] = db.spool
+  assert.equal(s.filament_id, 2)
+  assert.equal(s.extra.tag, JSON.stringify(uuid))
+  assert.equal(s.initial_weight, 750)
+  s.extra.tag = uuid
+  for (const percent of [80, 90, undefined])
+    assert.equal((await db.sync({ ...item, percent })).action, 'unchanged')
+  await db.sync({ ...item, uuid: 'a'.repeat(32) })
+  assert.equal(db.filament.length, 2)
+  await db.sync({ ...item, grams: 240 })
+  assert.equal(s.remaining_weight, 240)
+  await db.sync({ ...item, percent: 0 })
+  assert.equal(s.remaining_weight, 0)
+  s.archived = true
+  assert.equal((await db.sync(item)).action, 'archived')
+  db.spool.push(s)
+  await assert.rejects(db.sync(item), /Multiple/)
+  assert.deepEqual(db.writes.slice(4), ['spool', 'spool/1', 'spool/1'])
+})
+
+test('API failures, incomplete profiles, lost creation response and retry', async t => {
+  const db = await spoolman(t)
+  db.fields.push({ key: 'tag', field_type: 'integer' })
+  await assert.rejects(db.sync(item), /text field/)
+  db.fields[0].field_type = 'text'
+  await assert.rejects(db.sync({ ...item, color: undefined }), /Waiting/)
+  for (const path of ['spool?allow_archived=true', 'filament', 'vendor']) {
+    db.fail = path
+    await assert.rejects(db.sync(item), /503/)
+  }
+  db.fail = undefined
+  db.lost = 'spool'
+  await assert.rejects(db.sync(item))
+  assert.equal((await db.sync(item)).action, 'unchanged')
+  assert.equal(db.spool.length, 1)
+})
+
+test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdown', { timeout: 8000 }, async t => {
+  const db = await spoolman(t)
+  const dir = mkdtempSync(tmpdir() + '/ams-')
+  t.after(() => rmSync(dir, { recursive: true }))
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+    '-subj','/CN=' + serial,'-keyout','key','-out','cert'], { cwd: dir, stdio: 'ignore' })
+  const cert = readFileSync(dir + '/cert')
+  const broker = tls.createServer({ cert, key: readFileSync(dir + '/key') }, socket => {
+    const packets = parser()
+    socket.on('data', chunk => packets.parse(chunk))
+    socket.on('error', () => {})
+    const send = packet => socket.write(generate(packet))
+    packets.on('packet', p => {
+      if (p.cmd === 'connect') {
+        assert.equal(p.username, 'bblp')
+        assert.equal(p.password.toString(), 'test-code')
+        send({ cmd: 'connack', returnCode: 0 })
+      } else if (p.cmd === 'subscribe') {
+        assert.equal(p.subscriptions[0].topic, 'device/' + serial + '/report')
+        send({ cmd: 'suback', messageId: p.messageId, granted: [0] })
+      } else if (p.cmd === 'publish') {
+        assert.equal(p.topic, 'device/' + serial + '/request')
+        assert.equal(JSON.parse(p.payload).pushing.command, 'pushall')
+        const ams = [{ id: '0', tray: [tray, {}, tray] },
+          { id: '1', tray: [{ ...tray, tray_uuid: 'b'.repeat(32) }] }]
+        for (const payload of ['{', '{}', JSON.stringify({ print: { home_flag: 128, ams: { ams } } })])
+          send({ cmd: 'publish', topic: 'device/' + serial + '/report', payload })
+      }
+    })
+  })
+  broker.listen(0, host)
+  await once(broker, 'listening')
+  t.after(() => broker.close())
+  const app = start({ SPOOLMAN_URL: db.url, BAMBU_HOST: host, BAMBU_ACCESS_CODE: 'test-code', METRICS_PORT: 0 },
+    (...args) => printer(...args, { ca: cert, port: broker.address().port }))
+  t.after(() => app.stop())
+  for (let i = 0; i < 100 && db.spool.length < 2; i++) await delay(40)
+  assert.equal(db.spool.length, 2)
+  assert.equal(db.filament.length, 1)
+  const url = 'http://127.0.0.1:' + app.server.address().port
+  assert.equal((await fetch(url)).status, 404)
+  const metrics = await (await fetch(url + '/metrics')).text()
+  assert.match(metrics, /ams_connected_printers 1/)
+  assert.match(metrics, /ams_errors_total\{source="report"\} 1/)
+})
+
+test('SIGTERM stops discovery cleanly', { timeout: 5000 }, async t => {
+  const child = spawn(process.execPath, ['main.js'], { env: { SPOOLMAN_URL: 'http://local', METRICS_PORT: '0' } })
+  t.after(() => child.kill('SIGKILL'))
+  for await (const chunk of child.stdout) {
+    if (chunk.includes('listening')) child.kill('SIGTERM')
+  }
+  assert.equal(child.exitCode ?? (await once(child, 'exit'))[0], 0)
+})
+
+test('discovery deduplicates advertisements and recovers from an outage', async t => {
+  const { createSocket } = await import('node:dgram')
+  const db = await spoolman(t)
+  db.fail = 'field/spool'
+  let report, calls = 0, stops = 0
+  const app = start({
+    SPOOLMAN_URL: db.url, METRICS_PORT: 0,
+    BAMBU_ACCESS_CODES: JSON.stringify({ [serial]: 'private' })
+  }, (address, id, password, receive) => {
+    calls++
+    assert.deepEqual([address, id, password], [host, serial, 'private'])
+    report = () => receive(item, { host })
+    return () => { stops++ }
+  })
+  t.after(async () => { await app.stop(); assert.equal(stops, 1) })
+  await once(app.server, 'listening')
+  const socket = createSocket('udp4')
+  t.after(() => socket.close())
+  for (const port of [1990, 2021]) {
+    socket.send('NT: urn:bambulab-com:device:3dprinter:1\r\nUSN: ' + serial + '\r\n', port, host)
+  }
+  for (let i = 0; i < 50 && !report; i++) await delay(10)
+  report()
+  const metrics = async () => (await fetch('http://127.0.0.1:' + app.server.address().port + '/metrics')).text()
+  for (let i = 0; i < 50 && !(await metrics()).includes('source="spoolman"'); i++) await delay(10)
+  assert.match(await metrics(), /ams_errors_total\{source="spoolman"\} 1/)
+  db.fail = undefined
+  report()
+  for (let i = 0; i < 50 && !db.spool.length; i++) await delay(10)
+  assert.equal(db.spool.length, 1)
+  assert.equal(calls, 1)
+})
+
+test('bad startup configuration fails without printing credentials', async () => {
+  const child = spawn(process.execPath, ['main.js'], { env: { SPOOLMAN_URL: 'bad-secret' } })
+  let message = ''
+  child.stderr.on('data', chunk => { message += chunk })
+  assert.equal((await once(child, 'exit'))[0], 1)
+  assert.match(message, /Invalid configuration/)
+  assert.doesNotMatch(message, /bad-secret/)
+})
