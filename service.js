@@ -1,3 +1,4 @@
+import { cloudApi, track } from './cloud.js'
 import dgram from 'node:dgram'
 import http from 'node:http'
 import { readFileSync } from 'node:fs'
@@ -6,6 +7,7 @@ import prom from '@prometheus-io/client'
 import { identify, inventory } from './inventory.js'
 
 const ca = readFileSync(new URL('./printer.pem', import.meta.url))
+const consumed = new prom.Counter({ name: 'ams_print_grams_total', help: 'Estimated cloud print grams deducted' })
 const connected = new prom.Gauge({ name: 'ams_connected_printers', help: 'Subscribed printers' })
 const synced = new prom.Counter({ name: 'ams_sync_total', help: 'Tray reconciliation results', labelNames: ['action'] })
 const errors = new prom.Counter({ name: 'ams_errors_total', help: 'Recoverable errors', labelNames: ['source'] })
@@ -29,16 +31,20 @@ export function announcement(message) {
   if (serialPattern.test(serial)) return serial.toUpperCase()
 }
 
-export function printer(host, serial, code, receive, tls = {}) {
+export function printer(host, serial, code, receive, tls = {}, cloud) {
+  const report = cloud && track(serial, cloud.api, receive, error => failure('tasks', error, serial))
   const client = mqtt.connect({
-    host, protocol: 'mqtts', port: 8883, ca, ...tls,
+    host, protocol: 'mqtts', port: 8883,
     username: 'bblp', password: code, reconnectPeriod: 15000,
     connectTimeout: 10000, resubscribe: false, queueQoSZero: false,
-    checkServerIdentity(_, cert) {
-      const id = cert.subject?.CN?.toUpperCase()
-      if (!serialPattern.test(id) || (serial && serial !== id)) return Error('Printer serial mismatch')
-      serial = id
-    }
+    ...(cloud ? { username: cloud.username } : {
+      ca,
+      checkServerIdentity(_, cert) {
+        const id = cert.subject?.CN?.toUpperCase()
+        if (!serialPattern.test(id) || (serial && serial !== id)) return Error('Printer serial mismatch')
+        serial = id
+      }
+    }), ...tls
   })
   let timer, flags
   function refresh() {
@@ -66,14 +72,19 @@ export function printer(host, serial, code, receive, tls = {}) {
     try {
       const data = JSON.parse(payload)?.print
       if (Number.isInteger(data?.home_flag)) flags = data.home_flag
-      if (!Array.isArray(data?.ams?.ams)) return
-      for (const unit of data.ams.ams) {
+      if (!data) return
+      const entries = []
+      for (const unit of Array.isArray(data.ams?.ams) ? data.ams.ams : []) {
         if (!Array.isArray(unit?.tray)) continue
         for (const tray of unit.tray) {
           const item = identify(tray, flags)
-          if (item) receive(item, { host, ams: unit.id, slot: tray.id })
+          if (!tray) continue
+          const context = { host, serial, ams: unit.id, slot: tray.id }
+          if (report) entries.push({ item, context })
+          else if (item) receive(item, context)
         }
       }
+      report?.(data, entries)
     } catch (error) { failure('report', error, host) }
   })
   client.on('close', () => {
@@ -89,7 +100,11 @@ export function printer(host, serial, code, receive, tls = {}) {
 
 export function start(env, dial = printer) {
   const controller = new AbortController()
-  const sync = inventory(env.SPOOLMAN_URL, controller.signal)
+  const token = env.BAMBU_TOKEN
+  if (env.BAMBU_REGION && !['cn', 'global'].includes(env.BAMBU_REGION)) throw Error('Invalid region')
+  const sync = inventory(env.SPOOLMAN_URL, controller.signal, !!token)
+  if (token && (env.BAMBU_HOST || env.BAMBU_ACCESS_CODE || env.BAMBU_ACCESS_CODES))
+    throw Error('Choose cloud or local mode')
   const codes = JSON.parse(env.BAMBU_ACCESS_CODES || '{}')
   if (!codes || typeof codes !== 'object' || Array.isArray(codes) ||
       Object.entries(codes).some(([id, code]) => !serialPattern.test(id) || !code || typeof code !== 'string'))
@@ -101,13 +116,15 @@ export function start(env, dial = printer) {
   let running, stopping = false
   // One writer across all printers. Keep only the newest queued reading per UUID.
   async function drain() {
-    for (const [uuid, { item, context, key }] of pending) {
-      pending.delete(uuid)
+    for (const [id, { item, context, key }] of pending) {
+      pending.delete(id)
+      const uuid = item.uuid
       try {
         const result = await sync(item)
         recently.set(uuid, { key, until: Date.now() + 55000 })
         synced.inc({ action: result.action })
         last.set(Date.now() / 1000)
+        if (result.used) consumed.inc(result.used)
         if (['created', 'updated'].includes(result.action)) log(result.action, { ...context, ...result })
       } catch (error) {
         if (!controller.signal.aborted) failure('spoolman', error, context.host)
@@ -120,13 +137,37 @@ export function start(env, dial = printer) {
     const key = JSON.stringify(item)
     const previous = recently.get(item.uuid)
     if (previous?.key === key && previous.until > Date.now()) return
-    pending.set(item.uuid, { item, context, key })
+    pending.set(item.uuid + '/' + (item.usage?.id || ''), { item, context, key })
     running ??= drain()
   }
 
   const sockets = []
   const printers = new Map()
-  if (env.BAMBU_HOST) {
+  let discovery
+  if (token) {
+    const api = cloudApi(token, env.BAMBU_REGION, controller.signal)
+    async function discover() {
+      try {
+        const { ids, host, username, password } = await api.account()
+        if (stopping) return
+        for (const [id, p] of printers) {
+          if (ids.includes(id)) continue
+          p.stop()
+          printers.delete(id)
+        }
+        for (const id of ids) {
+          if (!serialPattern.test(id) || printers.has(id)) continue
+          const stop = dial(host, id, password, receive, {}, { api, username })
+          printers.set(id, { stop })
+          log('cloud_printer', { serial: id })
+        }
+      } catch (error) {
+        if (!stopping) failure('cloud', error)
+      }
+    }
+    discover()
+    discovery = setInterval(discover, 120000)
+  } else if (env.BAMBU_HOST) {
     printers.set('manual', { stop: dial(env.BAMBU_HOST, undefined, code, receive) })
   } else {
     for (const port of [1990, 2021]) {
@@ -163,6 +204,7 @@ export function start(env, dial = printer) {
     async stop() {
       log('stopping')
       stopping = true
+      clearInterval(discovery)
       pending.clear()
       for (const socket of sockets) socket.close()
       server.close()

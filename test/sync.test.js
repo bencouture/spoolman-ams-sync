@@ -8,6 +8,7 @@ import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parser, generate } from 'mqtt-packet'
+import { cloudApi, track } from '../cloud.js'
 import { identify, inventory } from '../inventory.js'
 import { announcement, printer, start } from '../service.js'
 
@@ -59,8 +60,8 @@ async function spoolman(t) {
     for await (const chunk of req) text += chunk
     const body = JSON.parse(text)
     db.writes.push(path)
-    if (path === 'field/spool/tag') {
-      db.fields.push({ ...body, key: 'tag' })
+    if (path.startsWith('field/spool/')) {
+      db.fields.push({ ...body, key: path.split('/').at(-1) })
       return res.end('[]')
     }
     if (req.method === 'PATCH') {
@@ -131,7 +132,7 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
   execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
     '-subj','/CN=' + serial,'-keyout','key','-out','cert'], { cwd: dir, stdio: 'ignore' })
   const cert = readFileSync(dir + '/cert')
-  let deny = false
+  let deny = false, online = false
   const broker = tls.createServer({ cert, key: readFileSync(dir + '/key') }, socket => {
     const packets = parser()
     socket.on('data', chunk => packets.parse(chunk))
@@ -139,7 +140,7 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
     const send = packet => socket.write(generate(packet))
     packets.on('packet', p => {
       if (p.cmd === 'connect') {
-        assert.equal(p.username, 'bblp')
+        assert.equal(p.username, online ? 'u_42' : 'bblp')
         assert.equal(p.password.toString(), 'test-code')
         send({ cmd: 'connack', returnCode: 0 })
       } else if (p.cmd === 'subscribe') {
@@ -148,9 +149,9 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
       } else if (p.cmd === 'publish') {
         assert.equal(p.topic, 'device/' + serial + '/request')
         assert.equal(JSON.parse(p.payload).pushing.command, 'pushall')
-        const ams = [{ id: '0', tray: [tray, {}, tray] },
-          { id: '1', tray: [{ ...tray, tray_uuid: 'b'.repeat(32) }] }]
-        for (const payload of ['{', '{}', JSON.stringify({ print: { home_flag: 128, ams: { ams } } })])
+        const ams = [{ id: '0', tray: [{...tray, id: '0'}, {}, {...tray, id: '0'}] },
+          { id: '1', tray: [{ ...tray, id: '0', tray_uuid: 'b'.repeat(32) }] }]
+        for (const payload of ['{', '{}', JSON.stringify({ print: { home_flag: 128, task_id: '77', gcode_state: 'RUNNING', mc_percent: 50, ams: { ams } } })])
           send({ cmd: 'publish', topic: 'device/' + serial + '/report', payload })
       }
     })
@@ -170,6 +171,22 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
   assert.match(metrics, /ams_connected_printers 1/)
   assert.match(metrics, /ams_errors_total\{source="report"\} 1/)
 
+  online = true
+  mockAccount(t)
+  const cloud = start({ SPOOLMAN_URL: db.url, BAMBU_TOKEN: 'test-code', METRICS_PORT: 0 },
+    (brokerHost, id, token, receive, _, settings) => {
+      assert.equal(brokerHost, 'us.mqtt.bambulab.com')
+      return printer(host, id, token, receive, {
+        ca: cert, servername: serial, port: broker.address().port
+      }, settings)
+    })
+  try {
+    for (let i = 0; i < 100 && db.spool[1].remaining_weight === 600; i++) await delay(20)
+    assert.deepEqual(db.spool.map(s => s.remaining_weight), [590, 585])
+  } finally {
+    await cloud.stop()
+  }
+  online = false
   deny = true
   const stop = printer(host, serial, 'test-code', () => assert.fail('Denied subscription'), {
     ca: cert, port: broker.address().port
@@ -236,4 +253,120 @@ test('bad startup configuration fails without printing credentials', async () =>
   assert.equal((await once(child, 'exit'))[0], 1)
   assert.match(message, /Invalid configuration/)
   assert.doesNotMatch(message, /bad-secret/)
+})
+
+function mockAccount(t) {
+  const native = global.fetch
+  const calls = []
+  t.mock.method(global, 'fetch', async (url, options) => {
+    if (!url.startsWith('https://api.bambulab.')) return native(url, options)
+    calls.push(url)
+    if (options.headers.Authorization !== 'Bearer test-code') return new Response(null, { status: 401 })
+    if (url.endsWith('/bind')) return Response.json({ devices: [{ dev_id: serial }] })
+    if (url.endsWith('/preference')) return Response.json({ uid: 42 })
+    if (url.endsWith('/tasks')) return Response.json({ hits: [
+      { id: 77, deviceId: 'wrong', amsDetailMapping: [{ ams: 0, weight: 400 }] },
+      { id: 76, deviceId: serial, amsDetailMapping: [{ ams: 0, weight: 500 }] },
+      { id: 77, deviceId: serial, amsDetailMapping: [{ ams: 0, weight: 20 }, { ams: 4, weight: 30 }] }
+    ] })
+    throw Error('Unexpected endpoint')
+  })
+  return calls
+}
+
+test('cloud discovery, region, task cache and expired token', async t => {
+  const calls = mockAccount(t)
+  const signal = new AbortController().signal
+  const api = cloudApi('test-code', 'cn', signal)
+  assert.equal((await api.account()).host, 'cn.mqtt.bambulab.com')
+  await Promise.all([api.tasks(), api.tasks()])
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every(url => url.startsWith('https://api.bambulab.cn/')))
+  await assert.rejects(cloudApi('wrong', 'us', signal).account(), /401/)
+  assert.throws(() => start({ SPOOLMAN_URL: 'http://local', BAMBU_TOKEN: 'x', BAMBU_HOST: host }))
+})
+
+test('print progress excludes preparation, handles pause, duplicate, restart, failure and finish', async t => {
+  const db = await spoolman(t)
+  const client = () => inventory(db.url, new AbortController().signal, true)
+  await client()(item)
+  const [spool] = db.spool
+  spool.extra.other = '"keep"'
+  const api = { tasks: async () => [1, 2, 3].map(id => ({ id, deviceId: serial, amsDetailMapping: [
+    { ams: 16, weight: 7.55 }, { amsId: 128, slotId: 0, weight: 30 },
+    { ams: 255, weight: 300 }, { ams: 16, weight: -1 }
+  ] })) }
+  let latest
+  const session = () => track(serial, api, value => { latest = value }, assert.fail)
+  const entries = [{ item, context: { ams: 128, slot: 0 } }]
+  let report = session()
+  async function update(data, expected) {
+    report(data, entries)
+    await delay(0)
+    await client()(latest)
+    assert.equal(spool.remaining_weight, expected)
+  }
+  await update({ task_id: 1, gcode_state: 'RUNNING', stg_cur: 2, mc_percent: 2 }, 600)
+  await update({ stg_cur: 0, mc_percent: 4 }, 600)
+  await update({ mc_percent: 52 }, 581.22)
+  await update({ gcode_state: 'PAUSE', mc_percent: 51 }, 581.22)
+  report = session()
+  await update({ task_id: 1, gcode_state: 'RUNNING', mc_percent: 52 }, 581.22)
+  await update({ gcode_state: 'FINISH' }, 562.45)
+  await update({ gcode_state: 'FINISH' }, 562.45)
+  await update({ task_id: 2, gcode_state: 'RUNNING', mc_percent: 50 }, 543.67)
+  await update({ gcode_state: 'FAILED', mc_percent: 100 }, 543.67)
+  report = session()
+  await update({ task_id: 3, gcode_state: 'FINISH' }, 543.67)
+  assert.equal(spool.extra.other, '"keep"')
+})
+
+test('new mid-print RFID starts at current estimate and ignores unrelated jobs', async t => {
+  const db = await spoolman(t)
+  const sync = inventory(db.url, new AbortController().signal, true)
+  const usage = { id: 'A', progress: 50, active: true, total: 100, baseline: 0 }
+  await sync({ ...item, checkpoint: usage })
+  assert.equal((await sync({ ...item, usage })).action, 'unchanged')
+  assert.equal((await sync({ ...item, usage: { ...usage, progress: 100 } })).grams, 550)
+  assert.equal((await sync({ ...item, percent: 0 })).action, 'unchanged')
+})
+
+test('stale cloud task is never charged and RFID replacements start at the swap', async () => {
+  const reports = [], errors = []
+  const entries = [{ item, context: { ams: '0', slot: '1' } }]
+  const api = { tasks: async () => [{ id: 22, deviceId: serial, amsDetailMapping: [{ ams: 1, weight: 60 }] }] }
+  const report = track(serial, api, value => reports.push(value), e => errors.push(e))
+  report({ task_id: 21, gcode_state: 'RUNNING', mc_percent: 17 }, entries)
+  await delay(0)
+  assert.equal(reports.at(-1).usage, undefined)
+  assert.equal(errors.length, 1)
+  report({ task_id: 22, gcode_state: 'RUNNING', mc_percent: 30 }, entries)
+  await delay(0)
+  report({ mc_percent: 40 }, [{ item: { ...item, uuid: 'c'.repeat(32) }, context: entries[0].context }])
+  assert.equal(reports.at(-1).usage.baseline, 40)
+  report({ gcode_state: 'FINISH' }, [])
+  assert.equal(reports.at(-1).usage.progress, 100)
+  report({ task_id: 0, gcode_state: 'IDLE' }, [])
+  assert.equal(reports.at(-1).usage, undefined)
+})
+
+test('cloud discovery backs off after an outage and removes unbound printers', async t => {
+  let refresh, count = 0, closed = 0
+  const interval = global.setInterval
+  t.mock.method(global, 'setInterval', (fn, ms) => {
+    if (ms === 120000) { refresh = fn; return }
+    return interval(fn, ms)
+  })
+  t.mock.method(global, 'fetch', async url => {
+    if (url.endsWith('/preference')) return Response.json({ uid: '42' })
+    if (++count === 1) return new Response(null, { status: 503 })
+    return Response.json({ devices: count === 2 ? [{ dev_id: serial }] : [] })
+  })
+  const app = start({ SPOOLMAN_URL: 'http://local', BAMBU_TOKEN: 'test', METRICS_PORT: 0 },
+    () => () => { closed++ })
+  t.after(() => app.stop())
+  await once(app.server, 'listening')
+  await refresh()
+  await refresh()
+  assert.equal(closed, 1)
 })

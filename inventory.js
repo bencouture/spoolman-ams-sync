@@ -69,7 +69,12 @@ function remaining(item, initial) {
   if (grams <= initial) return Math.round(grams * 100) / 100
 }
 
-export function inventory(url, signal) {
+// Spoolman text extras contain JSON-encoded strings.
+function marker({ id, progress, start }) {
+  return JSON.stringify(JSON.stringify({ id, progress, start }))
+}
+
+export function inventory(url, signal, cloud = false) {
   const base = new URL(url)
   if (!['http:', 'https:'].includes(base.protocol) || base.search || base.hash || base.username || base.password)
     throw Error('Expected a Spoolman HTTP base URL')
@@ -89,7 +94,13 @@ export function inventory(url, signal) {
   let ready = false
   return async item => {
     if (!ready) {
-      const field = (await api('/field/spool')).find(f => f.key === 'tag')
+      const fields = await api('/field/spool')
+      const field = fields.find(f => f.key === 'tag')
+      if (cloud) {
+        const usage = fields.find(f => f.key === 'ams_usage')
+        if (!usage) await api('/field/spool/ams_usage', { name: 'AMS print progress', field_type: 'text' })
+        else if (usage.field_type !== 'text') throw Error('ams_usage must be a text field')
+      }
       if (!field) await api('/field/spool/tag', { name: 'RFID tag', field_type: 'text' })
       else if (field.field_type !== 'text') throw Error('Spool tag must be a text field')
       ready = true
@@ -102,14 +113,35 @@ export function inventory(url, signal) {
       const f = await filament(api, item)
       const initial = item.weight || f.weight || 1000
       const grams = remaining(item, initial)
+      const extra = { tag: JSON.stringify(item.uuid) }
+      if (item.checkpoint && grams !== undefined) extra.ams_usage = marker(item.usage ?? item.checkpoint)
       const created = await api('/spool', {
         filament_id: f.id, initial_weight: initial, remaining_weight: grams,
-        extra: { tag: JSON.stringify(item.uuid) }
+        extra
       })
       return { action: 'created', id: created.id, grams }
     }
     if (spool.archived) return { action: 'archived', id: spool.id }
     const initial = spool.initial_weight || item.weight || spool.filament.weight || 1000
+    if (cloud) {
+      const usage = item.usage
+      const unchanged = { action: 'unchanged', id: spool.id }
+      if (!usage || usage.start === null) return unchanged
+      const saved = spool.extra.ams_usage && JSON.parse(JSON.parse(spool.extra.ams_usage))
+      const prior = saved?.id === usage.id ? saved : undefined
+      if (!prior && !usage.active) return unchanged
+      if (prior && prior.progress >= usage.progress) return unchanged
+      const start = prior?.start ?? usage.start ?? 0
+      if (start >= 100) return unchanged
+      const from = Math.max(start, prior?.progress ?? usage.baseline)
+      const estimate = pct => Math.round(Math.round(100 * usage.total) * (pct - start) / (100 - start))
+      const used = Math.max(0, estimate(usage.progress) - estimate(from)) / 100
+      const grams = Math.max(0, Math.round(((spool.remaining_weight ?? initial) - used) * 100) / 100)
+      // Store the new cursor and absolute weight in the same Spoolman write.
+      const extra = { ...spool.extra, ams_usage: marker({ ...usage, start }) }
+      await api('/spool/' + spool.id, { extra, remaining_weight: grams }, 'PATCH')
+      return { action: 'updated', id: spool.id, grams, task: usage.id, used }
+    }
     const grams = remaining(item, initial)
     // Absolute writes survive retries. A stale reading must never add filament.
     if (grams !== undefined && grams < (spool.remaining_weight ?? initial) - 0.005) {

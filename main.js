@@ -5,6 +5,6 @@ try {
   process.once('SIGTERM', app.stop)
   process.once('SIGINT', app.stop)
 } catch {
-  console.error('Invalid configuration. Check SPOOLMAN_URL, BAMBU_HOST, BAMBU_ACCESS_CODE(S) and METRICS_PORT.')
+  console.error('Invalid configuration. Check SPOOLMAN_URL, BAMBU_TOKEN, BAMBU_REGION, BAMBU_HOST, BAMBU_ACCESS_CODE(S) and METRICS_PORT.')
   process.exit(1)
 }
