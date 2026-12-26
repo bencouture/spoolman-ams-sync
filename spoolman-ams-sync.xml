@@ -9,6 +9,7 @@
   <Icon>https://raw.githubusercontent.com/bencouture/spoolman-ams-sync/main/favicon.png</Icon>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <Overview>Sync Bambu Lab AMS rolls and filament usage to Spoolman. Add Bambu accounts in the web console. Run one sync per inventory. Use HTTP only on a trusted network because credentials travel in plain text.</Overview>
+  <Category>Productivity: Tools:Utilities Other:</Category>
   <Config Name="Spoolman URL" Target="SPOOLMAN_URL" Default="" Mode="" Description="Base URL for Spoolman, without /api/v1" Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Web UI port" Target="8080" Default="3030" Mode="tcp" Description="Managed account console. Update the console origin if you change this port." Type="Port" Display="always" Required="true" Mask="false"/>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/spoolman-ams-sync" Mode="rw" Description="Encrypted accounts and unlock secret. The configured user needs write access. Find operator_secret in the startup logs." Type="Path" Display="always" Required="true" Mask="false"/>
