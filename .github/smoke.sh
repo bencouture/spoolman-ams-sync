@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 image=${1:-sync}
+test "$(docker run --rm "$image" id -u)" = 99
+test "$(docker run --rm "$image" id -g)" = 100
+test "$(docker run --rm -e PUID=99 -e PGID=100 "$image" id -u)" = 99
+test "$(docker run --rm -e PUID=99 -e PGID=100 "$image" id -g)" = 100
+test "$(docker run --rm -e PUID=1234 -e PGID=1235 "$image" id -u)" = 1234
+test "$(docker run --rm -e PUID=1234 -e PGID=1235 "$image" id -g)" = 1235
 name=ams-smoke-$$
 dir=$(mktemp -d)
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT

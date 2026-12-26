@@ -17,18 +17,27 @@ jobs:
       - name: Verify admin setup, persistent restart, metrics and graceful shutdown
         run: sh .github/smoke.sh
   publish:
-    concurrency: publish-main
+    concurrency: publish-${{ github.ref }}
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
     env:
       IMAGE: ghcr.io/bencouture/spoolman-ams-sync
-      VERSION: v1.0.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Select image tags
+        id: tags
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: node .github/image-tags.mjs >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -42,8 +51,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: |
-            ${{ env.IMAGE }}:${{ env.VERSION }}
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.IMAGE }}:latest
-      - run: git tag "$VERSION" && git push origin "$VERSION"
+          tags: ${{ steps.tags.outputs.tags }}
+      - name: Tag new release
+        if: steps.tags.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: |
+          git tag "v$VERSION"
+          git push origin "v$VERSION"

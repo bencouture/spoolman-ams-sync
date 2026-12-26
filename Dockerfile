@@ -1,10 +1,11 @@
 FROM docker.io/library/node:24-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force && apk add --no-cache su-exec
 COPY index.html favicon.png ui.css *.js printer.pem LICENSE* ./
-RUN mkdir /data && chown node:node /data && chmod 700 /data
+COPY entrypoint.sh ./
+RUN mkdir /data && chown 99:100 /data && chmod 700 /data
 VOLUME ["/data"]
-USER node
 EXPOSE 9464 8080
+ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["node","main.js"]

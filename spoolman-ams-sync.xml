@@ -6,13 +6,14 @@
   <Support>https://github.com/bencouture/spoolman-ams-sync/issues</Support>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <ExtraParams>--user 99:100</ExtraParams>
   <Icon>https://raw.githubusercontent.com/bencouture/spoolman-ams-sync/main/favicon.png</Icon>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <Overview>Sync Bambu Lab AMS rolls and filament usage to Spoolman. Add Bambu accounts in the web console. Run one sync per inventory. Use HTTP only on a trusted network because credentials travel in plain text.</Overview>
-  <Config Name="Spoolman URL" Target="SPOOLMAN_URL" Default="" Mode="" Description="(optional) Base URL for Spoolman, if not using autodiscovery" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Spoolman URL" Target="SPOOLMAN_URL" Default="" Mode="" Description="Base URL for Spoolman, without /api/v1" Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Web UI port" Target="8080" Default="3030" Mode="tcp" Description="Managed account console. Update the console origin if you change this port." Type="Port" Display="always" Required="true" Mask="false"/>
-  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/spoolman-ams-sync" Mode="rw" Description="Encrypted accounts and unlock secret. UID 99 needs write access. Find operator_secret in the startup logs." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/spoolman-ams-sync" Mode="rw" Description="Encrypted accounts and unlock secret. The configured user needs write access. Find operator_secret in the startup logs." Type="Path" Display="always" Required="true" Mask="false"/>
+  <Config Name="User ID" Target="PUID" Default="99" Mode="" Description="User ID used to run the app; must have access to appdata." Type="Variable" Display="advanced" Required="true" Mask="false"/>
+  <Config Name="Group ID" Target="PGID" Default="100" Mode="" Description="Group ID used to run the app." Type="Variable" Display="advanced" Required="true" Mask="false"/>
   <Config Name="Console origin" Target="ADMIN_ORIGIN" Default="http://0.0.0.0:3030" Mode="" Description="Use 0.0.0.0 for any server IP or enter the exact browser origin without a trailing slash. Match the host port." Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Console bind" Target="ADMIN_BIND" Default="0.0.0.0" Mode="" Description="Allow a trusted reverse proxy on the Docker network to reach container port 8080." Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

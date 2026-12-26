@@ -2,11 +2,11 @@
 
 [![Test and publish](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml) · [Quick start](#quick-start) · [Unraid](#unraid) · [Sign in with Bambu](#sign-in-with-bambu)
 
-**Load a tagged roll into your Bambu Lab AMS and print as usual.** Spoolman AMS Sync adds the roll to [Spoolman](https://github.com/DonutFab/Spoolman) and subtracts the estimated grams you use as you print. It picks up rolls you already have loaded, too.
+**Load a tagged roll into your Bambu Lab AMS and print as usual.** Spoolman AMS Sync adds the roll to [Spoolman](https://github.com/DonutFab/Spoolman) and subtracts the estimated grams you use as you print.
 
 Move a roll to another slot or printer and it keeps the same Spoolman record. The app reads the roll’s RFID tag, so you never have to assign slots by hand. It skips rolls without a readable ID.
 
-One Docker container runs in the background. You can keep using Bambu Cloud and close the browser once you’ve signed in.
+**No Home Assistant or extra services required.** Use it with Spoolman and your Bambu AMS. One small Docker container runs in the background, and you can close the browser once you’ve signed in.
 
 ![Status page with two connected AMS units and eight rolls. Green PLA Basic has 624 g left in slot 1 of AMS 1.](docs/status.png)
 
@@ -38,7 +38,7 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080) using that exact address. [U
 <details>
 <summary>Use the Unraid template instead of the Docker command</summary>
 
-Use the [Unraid template](spoolman-ams-sync.xml). Fill in **Spoolman URL** even though the template marks it optional. The app needs it at startup. Give user ID 99 write access to the appdata directory.
+Use the [Unraid template](spoolman-ams-sync.xml). Fill in **Spoolman URL** and give the configured user write access to the appdata directory. The advanced **User ID** and **Group ID** settings default to 99 and 100; existing files must be accessible to the selected user.
 
 Start the container and open its **WebUI** at your server’s IP address on port **3030**. If you change the port, update **Console origin** to match. For a hostname, enter the exact browser origin without a trailing slash.
 
@@ -154,9 +154,11 @@ Keep `SPOOLMAN_URL` and replace the quick start’s admin settings, port mapping
 
 ## Footprint and testing
 
-The Alpine Linux image runs as a non-root user on x86-64 and ARM64. The local x86-64 build of v1.0.6 took about 190 MB on disk. Spoolman holds the inventory, so you don’t need another database.
+The Alpine Linux image runs as user ID 99 and group ID 100 by default on x86-64 and ARM64. Set `PUID` and `PGID` to use different IDs; the selected user needs access to `/data` and any existing files there. The local x86-64 build of v1.0.6 took about 190 MB on disk. Spoolman holds the inventory, so you don’t need another database.
 
-[GitHub Actions](.github/workflows/build.yml) runs the [test suite](test/) on every push and pull request. At v1.0.6, all 35 tests passed with 97.9% line coverage in a local run. Tests use a local MQTT broker over TLS and simulate the Bambu Cloud and Spoolman APIs. The [container check](.github/smoke.sh) signs in with a test account and restarts the container to check that it remembers the account. It also checks metrics and clean shutdown. Passing builds on `main` publish to [GHCR](https://github.com/bencouture/spoolman-ams-sync/pkgs/container/spoolman-ams-sync).
+[GitHub Actions](.github/workflows/build.yml) runs the [test suite](test/) on every push and pull request. At v1.0.6, all 35 tests passed with 97.9% line coverage in a local run. Tests use a local MQTT broker over TLS and simulate the Bambu Cloud and Spoolman APIs. The [container check](.github/smoke.sh) signs in with a test account and restarts the container to check that it remembers the account. It also checks metrics and clean shutdown. Passing builds publish to [GHCR](https://github.com/bencouture/spoolman-ams-sync/pkgs/container/spoolman-ams-sync). Main publishes `latest` and a commit SHA tag. The first main build for a new version also publishes that version and a matching Git tag. Branch builds publish `<version>-<branch>`, replacing characters Docker tags do not allow, such as `/`, with `-`. Branch names that differ only by those characters share an image tag.
+
+The version lives in `package.json` and `package-lock.json`. Update it with `npm version <version> --no-git-tag-version`, and move the relevant [changelog](CHANGELOG.md) entries into a dated release section when releasing. Use a new version for each release.
 
 The app uses unofficial Bambu Cloud endpoints that can change. The tests simulate token renewal. Live renewal still needs verification in both regions.
 
