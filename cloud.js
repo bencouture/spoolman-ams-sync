@@ -20,12 +20,18 @@ async function request(region, signal, path, body, headers = {}, site = false) {
     })
     const { status } = response
     if (!response.ok) {
-      await response.body?.cancel()
+      const challenged = site && response.headers.get('cf-mitigated') === 'challenge'
+      const missingCookie = !challenged && path === 'sign-in/tfa' && status === 403 &&
+        (await response.text()).includes('missing_cookie')
+      if (!response.bodyUsed) await response.body?.cancel()
+      if (challenged)
+        throw new CloudError('Bambu verification blocked by a Cloudflare challenge.', status)
+      if (missingCookie || (path === 'csrf' && [400, 403, 404].includes(status))) return null
       const after = response.headers.get('retry-after')
       const retry = /^\d+$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after)
       throw new CloudError(status === 429 ? 'Rate limited' : 'Bambu Cloud returned ' + status, status, retry || 0)
     }
-    if (site) {
+    if (path === 'csrf' || path === 'sign-in/tfa') {
       await response.body?.cancel()
       const name = path === 'csrf' ? 'bbl_csrf_token=' : 'token='
       const cookie = response.headers.getSetCookie().find(c => c.startsWith(name))
@@ -45,14 +51,17 @@ async function request(region, signal, path, body, headers = {}, site = false) {
 }
 
 export function auth(region, signal, action, body) {
+  if (region === 'cn' && action === 'sendsmscode')
+    return request(region, signal, 'v1/user-service/user/sendsmscode', body, {}, true)
   return request(region, signal, 'user-service/user/' + action, body)
 }
 
 export async function authenticator(region, signal, tfaKey, tfaCode) {
   const csrf = await request(region, signal, 'csrf', undefined, {}, true)
-  if (!csrf) throw new CloudError('Provider verification unavailable')
+  if (!csrf) return null
   const accessToken = await request(region, signal, 'sign-in/tfa', { tfaKey, tfaCode },
     { 'x-bbl-csrf-token': csrf, Cookie: 'bbl_csrf_token=' + csrf }, true)
+  if (accessToken === null) return null
   if (!accessToken) throw new CloudError('Challenge failed', 400)
   return { accessToken }
 }

@@ -49,10 +49,21 @@ export function admin(env, manager, printers) {
   }
 
   async function send(a) {
+    const email = a.account.includes('@')
+    if (email ? !/^[^\s@]+@[^\s@]+$/.test(a.account) : a.region !== 'cn' || !/^\+?\d{7,15}$/.test(a.account))
+      throw new CloudError('Use an email address or a mainland China phone number in the China region.')
     const key = a.region + '/' + a.account.toLowerCase()
     if (cooldown.get(key) > Date.now()) throw new CloudError('Wait one minute before resending.')
     cooldown.set(key, Date.now() + 60000)
-    await auth(a.region, a.controller.signal, 'sendemail/code', { email: a.account, type: 'codeLogin' })
+    try {
+      await auth(a.region, a.controller.signal, email ? 'sendemail/code' : 'sendsmscode',
+        { [email ? 'email' : 'phone']: a.account, type: 'codeLogin' })
+    } catch {
+      throw new CloudError('Could not send a sign-in code. Check your account and try again in a minute.')
+    }
+    a.controller.signal.throwIfAborted()
+    a.kind = 'verifyCode'
+    delete a.key
   }
 
   async function signin(s, body) {
@@ -67,7 +78,7 @@ export function admin(env, manager, printers) {
       cancel(s)
       const target = entries.get(id)
       if (!['cn', 'global'].includes(region) || (id && target?.row.region !== region) ||
-          typeof account !== 'string' || !account.trim() || account.trim() !== account || typeof password !== 'string' || !password ||
+          typeof account !== 'string' || !account.trim() || account.trim() !== account || typeof password !== 'string' ||
           (name != null && (typeof name !== 'string' || name.length > 60))) throw new CloudError('Check your sign-in fields.')
       a = s.attempt = { account, region, name, target: target?.generation,
         existing: new Map([...entries.values()].map(a => [a.row.region + '/' + a.row.uid, a.generation])),
@@ -78,8 +89,9 @@ export function admin(env, manager, printers) {
     a.busy = true
     const signal = a.controller.signal
     try {
-      if (action === 'resend') {
-        if (a.kind !== 'verifyCode') throw new CloudError('Cannot resend this challenge.')
+      if (action === 'resend' || action === 'useCode' || (action === 'login' && !password)) {
+        if (action === 'resend' && a.kind !== 'verifyCode') throw new CloudError('Cannot resend this challenge.')
+        if (action === 'useCode' && a.kind !== 'tfa') throw new CloudError('Already using a sign-in code.')
         await send(a)
       } else {
         if (action === 'verify' && (typeof code !== 'string' || !/^\d{4,10}$/.test(code)))
@@ -92,17 +104,19 @@ export function admin(env, manager, printers) {
           a.kind === 'tfa' ? await authenticator(a.region, signal, a.key, code) :
             await auth(a.region, signal, 'login', { account: a.account, code })
         signal.throwIfAborted()
-        if (data.accessToken) {
+        if (data?.accessToken) {
           delete a.nonce
           await manager.connect(data, a, signal)
           cancel(s)
           return {}
         }
-        if (action !== 'login') throw new CloudError('Challenge failed. Retry the code.')
-        a.kind = data.loginType
-        if (a.kind === 'verifyCode') await send(a)
-        else if (a.kind === 'tfa' && typeof data.tfaKey === 'string' && data.tfaKey) a.key = data.tfaKey
-        else throw new CloudError('Unsupported challenge.')
+        if (data === null) await send(a)
+        else if (action !== 'login') throw new CloudError('Challenge failed. Retry the code.')
+        else if (data.loginType === 'verifyCode') await send(a)
+        else if (data.loginType === 'tfa' && typeof data.tfaKey === 'string' && data.tfaKey) {
+          a.kind = 'tfa'
+          a.key = data.tfaKey
+        } else throw new CloudError('Unsupported challenge.')
       }
       a.nonce = randomUUID()
       return { attempt: a.nonce, challenge: a.kind }
@@ -166,7 +180,7 @@ export function admin(env, manager, printers) {
         cancel(s)
         sessions.delete(sid)
         res.setHeader('Set-Cookie', 'ams=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' + (secure ? '; Secure' : ''))
-      } else if (['login', 'cancel', 'verify', 'resend'].includes(action)) {
+      } else if (['login', 'cancel', 'verify', 'resend', 'useCode'].includes(action)) {
         return reply(200, await signin(s, body))
       } else {
         const a = entries.get(id)
@@ -177,7 +191,8 @@ export function admin(env, manager, printers) {
       }
       return reply(200)
     } catch (error) {
-      const message = error.status >= 500 ? 'Provider unavailable. Try again later.' :
+      const message = error instanceof CloudError && error.message === 'Bambu verification blocked by a Cloudflare challenge.' ? error.message :
+        error.status >= 500 ? 'Provider unavailable. Try again later.' :
         [400, 401, 403].includes(error.status) ?
         (action === 'verify' ? 'Code incorrect or expired.' : 'Invalid credentials or access denied.') :
         error instanceof CloudError ? error.message : 'Request cancelled.'

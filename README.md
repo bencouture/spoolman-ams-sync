@@ -32,7 +32,9 @@ docker run -d --name spoolman-ams-sync --restart unless-stopped \
   -p 127.0.0.1:9464:9464 ams-managed
 ```
 
-Open [the private console](http://127.0.0.1:8080) using that exact host. Unlock with the contents of the operator file. Choose **Add Bambu account**, select the correct region, and follow any email or authenticator prompt. A sign-in may send one verification email. Resends require an explicit click and a minute between requests. Challenges expire in five minutes. **Lock** ends the 15-minute operator session. Closing the page leaves synchronization running. **Remove** deletes local account credentials without revoking provider access or changing inventory or print history.
+Open [the private console](http://127.0.0.1:8080) using that exact host. Unlock with the contents of the operator file. Choose **Add Bambu account** and select the correct region. Enter your Bambu email address or mainland China phone number. Leave the password blank to request an email or SMS code, or enter your Bambu password and follow the verification prompt.
+
+If Bambu's website is missing the required CSRF cookie, the app requests a new email or SMS code automatically. If Cloudflare blocks authenticator verification, choose **Use email instead** or **Use SMS instead**. Enter the newly delivered code. Resends require an explicit click and a minute between requests. Challenges expire in five minutes. **Lock** ends the 15-minute operator session. Closing the page leaves synchronization running. **Remove** deletes local account credentials without revoking provider access or changing inventory or print history.
 
 Setting `ADMIN_ORIGIN` selects managed cloud mode even with zero accounts. Omit token and LAN settings. `ADMIN_PORT` defaults to 8080. On host networking **omit ADMIN_BIND** to keep the listener on loopback. For remote use put a trusted HTTPS reverse proxy in front of the private listener, preserve Host and Origin and set `ADMIN_ORIGIN` to the exact external HTTPS origin without a trailing slash. Forwarded headers are ignored. Never expose the listener or metrics to the public internet.
 

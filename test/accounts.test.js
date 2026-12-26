@@ -101,6 +101,9 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   m.login = () => Response.json({ loginType: 'other' })
   assert.match((await post(login)).error, /Unsupported/)
   m.login = () => Response.json({ loginType: 'tfa', tfaKey: 'key-sentinel' })
+  m.csrf = () => new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+  const blocked = await post({ ...login, region: 'cn' })
+  assert.match((await post({ ...verify, attempt: blocked.attempt })).error, /Cloudflare challenge/)
   m.csrf = () => new Response(null, { status: 204, headers: { 'set-cookie': 'bbl_csrf_token=csrf-sentinel' } })
   m.tfa = body => {
     assert.deepEqual(body, { tfaKey: 'key-sentinel', tfaCode: '001234' })
@@ -109,12 +112,62 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   const china = await post({ ...login, region: 'cn', name: '<img onerror=alert(1)>' })
   assert.equal(china.challenge, 'tfa')
   assert.equal((await post({ ...verify, attempt: china.attempt })).status, 200)
-  assert.ok(m.calls.filter(c => c.url.includes('bambulab.cn')).length === 5 && m.calls.filter(c => ['csrf', 'tfa'].includes(c.path)).every(c => new URL(c.url).hostname.endsWith('bambulab.cn')))
+  assert.ok(m.calls.filter(c => c.url.includes('bambulab.cn')).length === 7 && m.calls.filter(c => ['csrf', 'tfa'].includes(c.path)).every(c => new URL(c.url).hostname.endsWith('bambulab.cn')))
   const list = await post({ action: 'list' })
   assert.equal(list.accounts.length, 2)
   assert.match(list.accounts[1].issues.join(), /timing unknown/)
   const metrics = await (await native('http://127.0.0.1:' + app.server.address().port + '/metrics')).text()
   assert.doesNotMatch(metrics + JSON.stringify(list) + readFileSync(m.env.DATA_DIR + '/accounts.enc'), /sentinel|alice@/)
+})
+
+test('blank password requests a regional code without submitting a password', async t => {
+  const m = setup(t)
+  const post = await operator(await launch(t, m), m.env)
+  m.code = m.sendsmscode = () => Response.json({})
+  const phone = '13800000000'
+  assert.equal((await post({ ...login, password: '', account: phone })).status, 400)
+  assert.equal(m.calls.length, 0)
+  for (const [region, account, field, url] of [
+    ['global', login.account, 'email', 'https://api.bambulab.com/v1/user-service/user/sendemail/code'],
+    ['cn', phone, 'phone', 'https://bambulab.cn/api/v1/user-service/user/sendsmscode']
+  ]) {
+    const challenge = await post({ ...login, password: '', account, region })
+    assert.equal(challenge.challenge, 'verifyCode')
+    assert.equal(m.calls.at(-1).url, url)
+    assert.deepEqual(m.calls.at(-1).body, { [field]: account, type: 'codeLogin' })
+    const verify = { action: 'verify', attempt: challenge.attempt, code: '000123' }
+    assert.equal((await post({ ...verify, action: 'resend' })).status, 400)
+    assert.equal((await post(verify)).status, 200)
+    assert.deepEqual(m.calls.find(c => c.path === 'login' && c.body.account === account).body,
+      { account, code: verify.code })
+  }
+  assert.equal(m.calls.filter(c => c.path === 'login').length, 2)
+})
+
+test('switches to a fresh email challenge after CSRF failure or explicit choice after Cloudflare', async t => {
+  const m = setup(t)
+  const post = await operator(await launch(t, m), m.env)
+  let session = 0
+  m.login = body => body.code ? Response.json(tokens(++session)) : Response.json({ loginType: 'tfa', tfaKey: 'key' })
+  m.code = () => Response.json({})
+  for (const mode of ['cloudflare', 'no cookie', 'missing_cookie']) {
+    m.csrf = () => mode === 'cloudflare' ?
+      new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } }) :
+      new Response(null, { status: 204, headers: mode === 'no cookie' ? {} : { 'set-cookie': 'bbl_csrf_token=test' } })
+    m.tfa = () => new Response('missing_cookie', { status: 403 })
+    const verify = { action: 'verify', code: '123456', attempt: (await post(login)).attempt }
+    let next = await post(verify)
+    if (mode === 'cloudflare') {
+      assert.match(next.error, /Cloudflare/)
+      assert.equal(m.calls.at(-1).path, 'csrf')
+      next = await post({ action: 'useCode', attempt: verify.attempt })
+    }
+    assert.equal(next.challenge, 'verifyCode')
+    assert.equal(m.calls.at(-1).path, 'code')
+    assert.equal((await post(verify)).status, 400)
+    assert.equal((await post({ ...verify, code: '654321', attempt: next.attempt })).status, 200)
+    m.advance(61000)
+  }
 })
 
 test('timer rotates twice, restarts with durable credentials and transfers one shared subscription', async t => {

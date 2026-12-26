@@ -106,10 +106,14 @@ async function submit(action, form) {
     return list()
   }
   attempt = result.attempt
-  const email = result.challenge === 'verifyCode'
-  el('resend').hidden = !email
-  el('prompt').textContent = email ? 'Email verification code' : 'Authenticator code'
+  const sent = result.challenge === 'verifyCode'
+  const channel = login.elements.account.value.includes('@') ? 'email' : 'SMS'
+  verify.reset()
+  el('resend').textContent = sent ? 'Resend code' : 'Use ' + channel + ' instead'
+  el('resend').dataset.action = sent ? 'resend' : 'useCode'
+  el('prompt').textContent = sent ? 'Enter the code sent by ' + channel : 'Authenticator code'
   show(verify)
+  if (sent && action === 'verify') el('notice').textContent = 'Authenticator verification was unavailable. Bambu sent a new sign-in code.'
 }
 on(unlock, async () => {
   const secret = unlock.elements.secret.value
@@ -121,7 +125,7 @@ on(el('logout'), async () => { await call('logout'); location.reload() })
 on(el('add'), () => edit())
 on(login, () => submit('login', login), 'submit')
 on(verify, () => submit('verify', verify), 'submit')
-on(el('resend'), () => submit('resend'))
+on(el('resend'), () => submit(el('resend').dataset.action))
 for (const b of document.querySelectorAll('.cancel')) on(b, () => submit('cancel'))
 function refresh() {
   list().catch(() => { el('notice').textContent = 'Cannot load accounts. Check the admin connection.' })

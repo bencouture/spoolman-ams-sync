@@ -21,8 +21,9 @@
 <h1>Add Bambu account</h1>
 <label>Region<select name="region"><option value="global">Global</option><option value="cn">Mainland China</option></select></label>
 <label>Display name (optional)<input name="name" maxlength="60" autocomplete="off"></label>
-<label>Bambu account<input name="account" autocomplete="username" required></label>
-<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<label>Email or mainland China phone number<input name="account" autocomplete="username" required></label>
+<label>Password (optional)<input name="password" type="password" autocomplete="current-password"></label>
+<p>Leave the password blank to receive a sign-in code by email or SMS.</p>
 <button>Sign in</button> <button type="button" class="cancel">Cancel</button>
 </form>
 <form hidden id="verify">
