@@ -1,12 +1,64 @@
 name: Test and publish
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
 permissions:
   contents: read
 jobs:
+  nightly:
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.update.outputs.sha }}
+      pr: ${{ steps.update.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node .github/nightly.mjs
+          if git diff --quiet; then
+            echo "Base digest and dependencies unchanged"
+            exit 0
+          fi
+          version=$(node -p "require('./package.json').version")
+          branch="nightly/v$version"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Dockerfile package.json package-lock.json
+          git commit -m "Refresh base image and dependencies for v$version"
+          pr=$(gh pr list --head "$branch" --base main --json number,headRefOid --jq '.[0]')
+          if [[ -n "$pr" ]]; then
+            git fetch origin "$branch"
+            git diff --exit-code FETCH_HEAD HEAD
+            git checkout --detach FETCH_HEAD
+            number=$(jq -r .number <<< "$pr")
+          else
+            git push origin "HEAD:refs/heads/$branch"
+            url=$(gh pr create --base main --head "$branch" --fill)
+            number=${url##*/}
+          fi
+          echo "pr=$number" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   test:
+    needs: nightly
+    if: always() && (github.event_name == 'push' || github.event_name == 'pull_request' || needs.nightly.outputs.sha != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.nightly.outputs.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -18,11 +70,12 @@ jobs:
         run: sh .github/smoke.sh
   publish:
     concurrency: publish-${{ github.ref }}
-    needs: test
-    if: github.event_name == 'push' && github.ref_type == 'branch'
+    needs: [nightly, test]
+    if: always() && needs.test.result == 'success' && (needs.nightly.outputs.pr != '' || (github.event_name == 'push' && github.ref_type == 'branch'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
       packages: write
     env:
       IMAGE: ghcr.io/bencouture/spoolman-ams-sync
@@ -33,11 +86,24 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - name: Merge tested nightly PR
+        if: needs.nightly.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.nightly.outputs.pr }}
+          HEAD_SHA: ${{ needs.nightly.outputs.sha }}
+        run: |
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" \
+            -f sha="$HEAD_SHA" -f merge_method=merge --jq .sha)
+          git fetch origin "$merged"
+          git checkout --detach "$merged"
+          git diff --exit-code "$HEAD_SHA" HEAD
       - name: Select image tags
         id: tags
         env:
           BRANCH: ${{ github.ref_name }}
-        run: node .github/image-tags.mjs >> "$GITHUB_OUTPUT"
+        run: GITHUB_SHA=$(git rev-parse HEAD) node .github/image-tags.mjs >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
