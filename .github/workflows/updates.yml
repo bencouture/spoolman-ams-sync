@@ -22,12 +22,17 @@ jobs:
           node-version: 24
       - id: update
         run: |
+          current=$(node -p "require('./package.json').version")
+          echo "## Update check · $current" >> "$GITHUB_STEP_SUMMARY"
           node .github/nightly.mjs
           if git diff --quiet; then
-            echo "Base digest and dependencies unchanged"
+            echo "Build and publish skipped — base digest and dependencies unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           version=$(node -p "require('./package.json').version")
+          echo "Patch version **$version**" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          git diff --name-only | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Dockerfile package.json package-lock.json
@@ -59,11 +64,17 @@ jobs:
           fi
 
           sha=$(git rev-parse HEAD)
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "[Update PR #$pr]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr)" >> "$GITHUB_STEP_SUMMARY"
           run=$(dispatch "$BRANCH" "$sha")
+          echo " · [Test build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)" >> "$GITHUB_STEP_SUMMARY"
           gh run watch "$run" --exit-status
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" \
             -f sha="$sha" -f merge_method=merge --jq .sha)
           git fetch origin "$merged"
           git diff --exit-code "$sha" "$merged"
-          dispatch main "$merged"
+          release=$(dispatch main "$merged")
+          echo " · [Build and publish $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$release)" >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        run: echo "Update failed. See the failed step for details." >> "$GITHUB_STEP_SUMMARY"
