@@ -10,13 +10,34 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parser, generate } from 'mqtt-packet'
 import { cloudApi, track } from '../cloud.js'
 import { identify, inventory } from '../inventory.js'
-import { announcement, printer, start } from '../service.js'
+import { announcement, printer, start, updateSlots } from '../service.js'
 
 const uuid = '12345678901234567890123456789012'
 const serial = '01P123456789012'
 const tray = { tray_uuid: uuid, tray_id_name: 'A01-B6', tray_weight: '750', remain: 80 }
 const item = identify(tray, 128)
 const host = '127.0.0.1'
+
+test('AMS display retains other slots across partial reports and clears unloaded filament', () => {
+  const units = new Map()
+  updateSlots(units, { ams: [
+    { id: '0', tray: [{ ...tray, id: '0' }, { id: '1', tray_type: 'PETG', tray_color: 'FFFFFFFF' }] },
+    { id: '128', tray: [{ id: '0', tray_type: 'ABS' }] }
+  ] })
+  updateSlots(units, { tray_exist_bits: '2' })
+  assert.deepEqual(units.get(0), [
+    { name: 'Empty' }, { name: 'PETG', color: 'FFFFFF' }, { name: 'Empty' }, { name: 'Empty' }
+  ])
+  assert.equal(units.get(128)[0].name, 'ABS')
+  const reload = { ams: [{ id: '0', tray: [{ ...tray, id: '0' }] }] }
+  updateSlots(units, reload)
+  const loaded = units.get(0)[0]
+  assert.ok(loaded.loaded)
+  updateSlots(units, reload)
+  assert.equal(units.get(0)[0], loaded)
+  updateSlots(units, { ams: [{ id: '0', tray: [{ ...tray, id: '0', tray_uuid: 'a'.repeat(32) }] }] })
+  assert.notEqual(units.get(0)[0], loaded)
+})
 
 test('RFID, family, variant, RGB, capacity and sensor validation', () => {
   assert.deepEqual(item, { uuid, name: 'PLA Matte', material: 'PLA', weight: 750,

@@ -6,17 +6,10 @@ Spoolman AMS Sync finds printers linked to your Bambu Cloud account or advertise
 
 ## Managed Bambu Cloud accounts (unreleased)
 
-Build the working tree locally. Use one process per Spoolman inventory. Stop any previous sync container before switching. Keep the generated files outside the checkout and **reuse them on upgrades**. Run the setup commands once on a Docker host with OpenSSL.
+Build the working tree locally. Use one process per Spoolman inventory. Stop any previous sync container before switching. Reuse the data volume on upgrades.
 
 ```sh
 docker build -t ams-managed .
-dir="$HOME/.config/spoolman-ams-sync"
-mkdir -m 700 -p "$dir"
-chmod 700 "$dir"
-(umask 077; set -C; openssl rand -hex 32 > "$dir/operator" && openssl rand -hex 32 > "$dir/key")
-# The node user in the image must be able to read each mounted file.
-# These files stay inside the private directory on the host.
-chmod 444 "$dir/operator" "$dir/key"
 docker volume create ams-accounts
 ```
 
@@ -26,19 +19,19 @@ Start the container with a trusted Spoolman URL reachable from Docker.
 docker run -d --name spoolman-ams-sync --restart unless-stopped \
   -e SPOOLMAN_URL=http://192.168.1.10:8000 \
   -e ADMIN_ORIGIN=http://127.0.0.1:8080 -e ADMIN_BIND=0.0.0.0 \
-  -e ADMIN_SECRET_FILE=/operator -e DATA_KEY_FILE=/key \
-  -v "$dir/operator:/operator:ro" -v "$dir/key:/key:ro" \
   -v ams-accounts:/data -p 127.0.0.1:8080:8080 \
   -p 127.0.0.1:9464:9464 ams-managed
 ```
 
-Open [the private console](http://127.0.0.1:8080) using that exact host. Unlock with the contents of the operator file. Choose **Add Bambu account** and select the correct region. Enter your Bambu email address or mainland China phone number. Leave the password blank to request an email or SMS code, or enter your Bambu password and follow the verification prompt.
+Open [the private console](http://127.0.0.1:8080) using that exact host. Run `docker logs spoolman-ams-sync` and copy the `secret` from the latest `operator_secret` event to unlock the console. The app generates it on first startup and logs it on each restart. Keep the logs private. Choose **Add Bambu account** and select the correct region. Enter your Bambu email address and choose **Send sign-in code**. Enter the code from your email. Mainland China phone numbers receive the code by SMS.
 
-If Bambu's website is missing the required CSRF cookie, the app requests a new email or SMS code automatically. If Cloudflare blocks authenticator verification, choose **Use email instead** or **Use SMS instead**. Enter the newly delivered code. Resends require an explicit click and a minute between requests. Challenges expire in five minutes. **Lock** ends the 15-minute operator session. Closing the page leaves synchronization running. **Remove** deletes local account credentials without revoking provider access or changing inventory or print history.
+Resends require an explicit click and a minute between requests. Challenges expire in five minutes. The operator session lasts one hour from unlock. **Lock** ends it immediately. Closing the page leaves synchronization running. **Remove** deletes local account credentials without revoking provider access or changing inventory or print history.
 
 Setting `ADMIN_ORIGIN` selects managed cloud mode even with zero accounts. Omit token and LAN settings. `ADMIN_PORT` defaults to 8080. On host networking **omit ADMIN_BIND** to keep the listener on loopback. For remote use put a trusted HTTPS reverse proxy in front of the private listener, preserve Host and Origin and set `ADMIN_ORIGIN` to the exact external HTTPS origin without a trailing slash. Forwarded headers are ignored. Never expose the listener or metrics to the public internet.
 
-Accounts are stored in `DATA_DIR` (default /data) as an atomically replaced, AES-256-GCM encrypted file. Keep the data volume writable by the image's node user (UID 1000). Back up the volume and the 32-byte hex key separately. To upgrade, recreate the container using the same mounts. To change the operator secret, replace that file and recreate the container. For a storage warning, check permissions and restore the original key and intact volume before restarting. With an unrecoverable key or damaged file, retain the old volume and start with a fresh volume and new key, then sign in again. Passwords, verification codes and operator sessions are never stored on disk by the app.
+The Unraid template uses `--user 99:100`, `ADMIN_BIND=0.0.0.0`, `ADMIN_ORIGIN=http://0.0.0.0:3030` and `-p 3030:8080`. Give UID 99 write access to appdata. Open the server's IP address on port 3030. This origin accepts literal IP addresses on that port. For a hostname, set the exact browser origin. Use HTTP only on a trusted network because credentials and session cookies travel in plain text.
+
+The app creates a private encryption key in `/data/key` and stores accounts and the unlock secret together in `/data/accounts.enc` using AES-256-GCM. Back up the whole directory and protect the backup. Anyone with both files can decrypt the accounts. On upgrade, keep the existing `DATA_KEY_FILE` mount or copy the original key to `/data/key` before startup. The first start upgrades the old account array and imports a 64-character lowercase hexadecimal secret from `ADMIN_SECRET_FILE` if configured. Otherwise it generates a new unlock secret. If the key is missing, restore it from backup. Passwords, verification codes and operator sessions are never stored on disk by the app.
 
 ### Renewal and release status
 

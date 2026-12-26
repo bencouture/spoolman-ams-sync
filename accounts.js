@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import prom from '@prometheus-io/client'
-import { auth, cloudApi, CloudError } from './cloud.js'
+import { auth, authFailure, cloudApi, CloudError } from './cloud.js'
 import { vault } from './vault.js'
 
 const outcomes = new prom.Counter({ name: 'ams_renewals_total', help: 'Cloud renewal events', labelNames: ['result'] })
@@ -90,7 +90,10 @@ export function accounts(env, reconcile, log) {
       a.outage = null
       reconcile()
     } catch (error) {
-      if (current(a)) a.outage = error.status === 429 ? 'Rate limited' : 'Discovery unavailable'
+      if (current(a)) {
+        log('bambu_discovery_error', { region: a.row.region, ...authFailure(error) })
+        a.outage = error.status === 429 ? 'Rate limited' : 'Discovery unavailable'
+      }
     } finally { a.busy = false }
   }
 
@@ -196,6 +199,8 @@ export function accounts(env, reconcile, log) {
       if (a.candidate) r.refresh = null
       r.inFlight = !!a.candidate
       outcomes.inc({ result: transient ? 'retry' : 'failed' })
+      log('bambu_renewal_error', { region: r.region, ...authFailure(error),
+        retryAt: transient ? new Date(r.retry).toISOString() : undefined })
       try { save(r) } catch {}
     }
   }
@@ -218,7 +223,9 @@ export function accounts(env, reconcile, log) {
 
   try {
     store = vault(env)
-    for (const row of store.read()) install(row.inFlight ? { ...row, refresh: null, reason: interrupted } : row)
+    const rows = store.read()
+    for (const row of rows) install(row.inFlight ? { ...row, refresh: null, reason: interrupted } : row)
+    if (!store.secret) store.write(rows)
   } catch {
     entries.clear()
     store = null
@@ -227,6 +234,7 @@ export function accounts(env, reconcile, log) {
   return {
     entries, connect, renew, tick, suspended,
     get problem() { return problem },
+    get secret() { return store?.secret },
     get locked() { return !store },
     discover: () => Promise.all([...entries.values()].map(discover)),
     remove(a) {

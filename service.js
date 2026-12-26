@@ -1,12 +1,15 @@
 import { accounts } from './accounts.js'
 import { admin } from './admin.js'
+import { vault } from './vault.js'
 import { cloudApi, track } from './cloud.js'
 import dgram from 'node:dgram'
 import http from 'node:http'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import { readFileSync } from 'node:fs'
 import mqtt from 'mqtt'
 import prom from '@prometheus-io/client'
-import { identify, inventory } from './inventory.js'
+import { describeTray, identify, inventory } from './inventory.js'
 
 const ca = readFileSync(new URL('./printer.pem', import.meta.url))
 const consumed = new prom.Counter({ name: 'ams_print_grams_total', help: 'Estimated cloud print grams deducted' })
@@ -33,6 +36,45 @@ export function announcement(message) {
   if (serialPattern.test(serial)) return serial.toUpperCase()
 }
 
+export function updateSlots(units, ams) {
+  if (Array.isArray(ams?.ams) && !ams.ams.length) units.clear()
+  for (const unit of Array.isArray(ams?.ams) ? ams.ams : []) {
+    const id = Number(unit?.id)
+    if (!Number.isInteger(id) || id < 0 || id > 255 || !Array.isArray(unit.tray)) continue
+    const slots = units.get(id) ?? Array(id >= 128 ? 1 : 4).fill(null)
+    for (const tray of unit.tray) {
+      const slot = Number(tray?.id)
+      if (!Number.isInteger(slot) || slot < 0 || slot > 3) continue
+      const item = identify(tray, 128)
+      const { name, color } = item ?? describeTray(tray)
+      const previous = slots[slot]
+      if (!name && !color && !item) {
+        slots[slot] = { name: 'Empty' }
+        continue
+      }
+      const same = item ? previous?.uuid === item.uuid : !previous?.uuid && previous?.name === name && previous?.color === color
+      const changed = previous?.name === 'Empty' || (item && previous?.uuid && previous.uuid !== item.uuid)
+      slots[slot] = same ? previous : {}
+      Object.assign(slots[slot], { name: name || 'Unknown', color })
+      if (item) slots[slot].uuid = item.uuid
+      if (changed) slots[slot].loaded = Date.now()
+      if (!item && tray.remain_g != null && Number.isFinite(Number(tray.remain_g)) && Number(tray.remain_g) >= 0)
+        slots[slot].grams = Number(tray.remain_g)
+    }
+    units.set(id, slots)
+  }
+  if (/^[0-9a-f]{1,8}$/i.test(ams?.tray_exist_bits)) {
+    const mask = parseInt(ams.tray_exist_bits, 16)
+    for (const [id, slots] of units) {
+      if (id > 3) continue
+      slots.forEach((slot, index) => {
+        if (!(mask & (1 << (id * 4 + index)))) slots[index] = { name: 'Empty' }
+        else if (slot?.name === 'Empty') slots[index] = null
+      })
+    }
+  }
+}
+
 export function printer(host, serial, code, receive, tls = {}, cloud) {
   const report = cloud && track(serial, cloud.api, receive, error => { cloud.missing?.(); failure('tasks', error, serial) })
   const client = mqtt.connect({
@@ -49,12 +91,15 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
     }), ...tls
   })
   let timer, flags, closed = false
+  const refreshInterval = 60000
   function refresh() {
+    cloud?.nextSync?.(Date.now() + refreshInterval)
     client.publish('device/' + serial + '/request', JSON.stringify({
       pushing: { sequence_id: '0', command: 'pushall' }
     }))
   }
   client.on('error', error => {
+    cloud?.issue?.('connection', 'Printer connection failed. Check the printer network and Bambu sign-in.')
     if ([4, 5, 134, 135].includes(error.code)) cloud?.rejected?.()
     failure('mqtt', Error('Broker connection failed'), host)
   })
@@ -62,6 +107,7 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
     if (closed) return
     client.subscribe('device/' + serial + '/report', (error, grants) => {
       if (error || grants?.[0]?.qos === 128) {
+        cloud?.issue?.('connection', 'Printer subscription refused. Check the account’s printer access and sign in again.')
         failure('subscribe', Error('Subscription refused'), host)
         client.stream.destroy()
         return
@@ -71,7 +117,7 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
       connected.inc()
       cloud?.status?.(true)
       refresh()
-      timer = setInterval(refresh, 60000)
+      timer = setInterval(refresh, refreshInterval)
     })
   })
   client.on('message', (topic, payload) => {
@@ -80,6 +126,7 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
       const data = JSON.parse(payload)?.print
       if (Number.isInteger(data?.home_flag)) flags = data.home_flag
       if (!data) return
+      cloud?.slots?.(data.ams)
       const entries = []
       for (const unit of Array.isArray(data.ams?.ams) ? data.ams.ams : []) {
         if (!Array.isArray(unit?.tray)) continue
@@ -92,7 +139,11 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
         }
       }
       report?.(data, entries)
-    } catch { failure('report', Error('Invalid printer report'), host) }
+      cloud?.issue?.('report')
+    } catch {
+      cloud?.issue?.('report', 'Invalid printer report. Check the printer firmware and AMS connection.')
+      failure('report', Error('Invalid printer report'), host)
+    }
   })
   client.on('close', () => {
     flags = undefined
@@ -116,6 +167,24 @@ export function start(env, dial = printer) {
   const managed = !!env.ADMIN_ORIGIN
   if (managed && token) throw Error('Choose managed or static credentials')
   const sync = inventory(env.SPOOLMAN_URL, controller.signal, managed || !!token)
+  const spoolman = { discovered: false, connected: false, created: 0, grams: 0 }
+  const hostname = new URL(env.SPOOLMAN_URL).hostname.replace(/^\[|\]$/g, '')
+  let totals, monitor
+  async function checkSpoolman() {
+    let status = ''
+    spoolman.connected = await sync.probe().catch(error => {
+      status = error.message.match(/returned (\d{3})$/)?.[1] || ''
+      return false
+    })
+    spoolman.error = spoolman.connected ? undefined :
+      'Spoolman connection failed' + (status ? ' (HTTP ' + status + ')' : '') +
+      '. Check the Spoolman URL, service and network access.'
+    if (spoolman.connected) {
+      spoolman.discovered = true
+      spoolman.ip = isIP(hostname) ? hostname : await lookup(hostname).then(r => r.address, () => undefined)
+    }
+    web.publish()
+  }
   if ((managed || token) && (env.BAMBU_HOST || env.BAMBU_ACCESS_CODE || env.BAMBU_ACCESS_CODES))
     throw Error('Choose cloud or local mode')
   const codes = JSON.parse(env.BAMBU_ACCESS_CODES || '{}')
@@ -134,14 +203,44 @@ export function start(env, dial = printer) {
       if (source && printers.get(context.serial) !== source) continue
       const uuid = item.uuid
       try {
-        const result = await sync(item)
+        const slot = source?.units.get(Number(context.ams))?.[context.slot]
+        const result = await sync(item, spool => {
+          if (!slot || slot.uuid !== uuid) return
+          slot.firstSeen = spool.registered
+          slot.grams = spool.remaining_weight
+        })
+        source?.issues.delete(uuid)
+        if (slot?.uuid === uuid && result.grams != null) slot.grams = result.grams
         recently.set(uuid, { key, until: Date.now() + 55000 })
         synced.inc({ action: result.action })
         last.set(Date.now() / 1000)
-        if (source && printers.get(context.serial) === source) source.owner.lastSync = Date.now()
+        if (source && printers.get(context.serial) === source) {
+          source.owner.lastSync = Date.now()
+          source.lastSync.set(Number(context.ams), source.owner.lastSync)
+        }
         if (result.used) consumed.inc(result.used)
+        if (managed && (result.action === 'created' || result.used)) {
+          if (result.action === 'created') spoolman.created++
+          spoolman.grams = Math.round((spoolman.grams + (result.used || 0)) * 100) / 100
+          try {
+            totals?.write({ created: spoolman.created, grams: spoolman.grams })
+            if (totals) spoolman.warning = undefined
+          } catch {
+            spoolman.warning = 'Cannot save sync totals'
+          }
+        }
+        web?.publish()
         if (['created', 'updated'].includes(result.action)) log(result.action, { ...context, ...result })
       } catch (error) {
+        if (source) {
+          const reason = error.message === 'Multiple spools share this RFID tag' ?
+            'Duplicate RFID tag. Keep the tag on only one Spoolman record.' :
+            error.message.endsWith('must be a text field') ? error.message + '. Check Spoolman custom fields.' :
+            error.message === 'Waiting for filament type and color' ? 'Set the filament type and color on the printer.' :
+            'Spoolman sync failed. Check the server and spool record.'
+          source.issues.set(uuid, 'AMS ' + (Number(context.ams) + 1) + ', slot ' + (Number(context.slot) + 1) + '. ' + reason)
+          web.publish()
+        }
         if (!controller.signal.aborted) failure('spoolman', error, context.host)
       }
     }
@@ -175,23 +274,56 @@ export function start(env, dial = printer) {
     }
     for (const [id, owner] of owners) {
       if (printers.has(id)) continue
-      const p = { owner, connected: false }
+      const p = { owner, connected: false, units: new Map(), lastSync: new Map(), issues: new Map() }
       printers.set(id, p)
       const live = () => !stopping && printers.get(id) === p && !manager.suspended(owner.row)
       const { host, username, password } = owner.info
       p.stop = dial(host, id, password, (item, context) => {
         if (live()) receive(item, context, p)
       }, {}, {
-        username, api: { tasks: owner.api.tasks, matched: () => { p.missing = false } },
-        status: up => { p.connected = up },
-        missing: () => { p.missing = true },
+        username, api: { tasks: owner.api.tasks, matched: () => { p.missing = false; web?.publish() } },
+        issue: (key, message) => {
+          if (p.issues.get(key) === message) return
+          if (message) p.issues.set(key, message)
+          else p.issues.delete(key)
+          web?.publish()
+        },
+        status: up => {
+          p.connected = up
+          if (up) p.issues.delete('connection')
+          if (!up) {
+            p.nextSync = undefined
+            p.units.clear()
+            if (!p.issues.has('connection')) p.issues.set('connection', 'Printer disconnected. Check its power and network.')
+          }
+          web?.publish()
+        },
+        nextSync: time => { p.nextSync = time; web?.publish() },
+        slots: ams => {
+          if (!ams) return
+          updateSlots(p.units, ams)
+          const loaded = new Set([...p.units.values()].flat().map(slot => slot?.uuid))
+          for (const key of p.issues.keys()) if (key.length === 32 && !loaded.has(key)) p.issues.delete(key)
+          web?.publish()
+        },
+        missing: () => { p.missing = true; web?.publish() },
         rejected: () => { if (live()) manager.renew(owner) }
       })
     }
   }
   if (managed) {
     manager = accounts(env, reconcile, log)
-    web = admin(env, manager, printers)
+    web = admin(env, manager, printers, log, spoolman)
+    try {
+      const store = vault(env, 'totals.enc')
+      const saved = store.read()
+      if (!Array.isArray(saved)) Object.assign(spoolman, saved)
+      totals = store
+    } catch {
+      spoolman.warning = 'Cannot load sync totals. Showing this session only.'
+    }
+    checkSpoolman()
+    monitor = setInterval(checkSpoolman, 10000)
     manager.tick()
     manager.discover()
     discovery = setInterval(manager.discover, 120000)
@@ -258,6 +390,7 @@ export function start(env, dial = printer) {
       stopping = true
       clearInterval(discovery)
       clearInterval(scheduler)
+      clearInterval(monitor)
       web?.stop()
       manager?.stop()
       pending.clear()

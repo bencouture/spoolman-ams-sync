@@ -6,9 +6,17 @@ export class CloudError extends Error {
   }
 }
 
-async function request(region, signal, path, body, headers = {}, site = false) {
+export function authFailure(error) {
+  if (!(error instanceof CloudError)) return { reason: 'Unexpected internal error' }
+  return { reason: error.message, status: error.status || undefined,
+    retryAfterMs: error.retry ? Math.max(0, error.retry - Date.now()) : undefined, ...error.details }
+}
+
+async function request(region, signal, path, body, headers = {}, site = false, logFallback) {
   const domain = region === 'cn' ? 'bambulab.cn' : 'bambulab.com'
   const base = site ? 'https://' + domain + '/api/' : 'https://api.' + domain + '/v1/'
+  const started = performance.now()
+  const details = { region, endpoint: base + path, method: body ? 'POST' : 'GET' }
   try {
     const response = await fetch(base + path, {
       method: body ? 'POST' : 'GET', body: JSON.stringify(body),
@@ -19,14 +27,19 @@ async function request(region, signal, path, body, headers = {}, site = false) {
       redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(12000)])
     })
     const { status } = response
+    details.status = status
+    const challenged = response.headers.get('cf-mitigated') === 'challenge'
+    if (challenged) details.cloudflareChallenge = true
     if (!response.ok) {
-      const challenged = site && response.headers.get('cf-mitigated') === 'challenge'
       const missingCookie = !challenged && path === 'sign-in/tfa' && status === 403 &&
         (await response.text()).includes('missing_cookie')
       if (!response.bodyUsed) await response.body?.cancel()
-      if (challenged)
+      if (site && challenged)
         throw new CloudError('Bambu verification blocked by a Cloudflare challenge.', status)
-      if (missingCookie || (path === 'csrf' && [400, 403, 404].includes(status))) return null
+      if (missingCookie || (path === 'csrf' && [400, 403, 404].includes(status))) {
+        details.reason = missingCookie ? 'Bambu reported missing_cookie' : 'CSRF request rejected'
+        return null
+      }
       const after = response.headers.get('retry-after')
       const retry = /^\d+$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after)
       throw new CloudError(status === 429 ? 'Rate limited' : 'Bambu Cloud returned ' + status, status, retry || 0)
@@ -35,18 +48,32 @@ async function request(region, signal, path, body, headers = {}, site = false) {
       await response.body?.cancel()
       const name = path === 'csrf' ? 'bbl_csrf_token=' : 'token='
       const cookie = response.headers.getSetCookie().find(c => c.startsWith(name))
-      return cookie?.split(';')[0].slice(name.length)
+      const value = cookie?.split(';')[0].slice(name.length)
+      if (!value) details.reason = 'Missing or empty ' + name.slice(0, -1) + ' cookie'
+      return value
     }
     if (status === 204) return {}
-    const data = await response.json()
+    const bodyText = await response.text()
+    if (path === 'user-service/user/sendemail/code' && status === 200 && !challenged && !bodyText.trim()) return {}
+    const data = JSON.parse(bodyText)
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SyntaxError()
     return data
   } catch (error) {
-    if (error instanceof CloudError) throw error
+    if (error instanceof CloudError) {
+      error.details = details
+      throw error
+    }
     const failure = new CloudError(error instanceof SyntaxError ? 'Invalid provider response' :
-      error.name === 'TimeoutError' ? 'Provider timed out' : 'Provider unavailable')
+      error.name === 'TimeoutError' ? 'Provider timed out' : signal.aborted ? 'Request cancelled' : 'Provider unavailable')
+    failure.details = details
+    const code = error.cause?.code
+    if (typeof code === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+|ERR_[A-Z_]+|CERT_[A-Z_]+)$/.test(code))
+      details.networkCode = code
     failure.beforeSend = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.cause?.code)
     throw failure
+  } finally {
+    details.elapsedMs = Math.round(performance.now() - started)
+    if (details.reason) logFallback?.(details)
   }
 }
 
@@ -56,11 +83,18 @@ export function auth(region, signal, action, body) {
   return request(region, signal, 'user-service/user/' + action, body)
 }
 
-export async function authenticator(region, signal, tfaKey, tfaCode) {
-  const csrf = await request(region, signal, 'csrf', undefined, {}, true)
+export async function authenticator(region, signal, tfaKey, tfaCode, logFallback) {
+  let csrf
+  try {
+    csrf = await request(region, signal, 'csrf', undefined, {}, true, logFallback)
+  } catch (error) {
+    if (signal.aborted || !(error instanceof CloudError) || error.status === 429 || error.retry) throw error
+    logFallback?.({ ...error.details, reason: error.message })
+    return null
+  }
   if (!csrf) return null
   const accessToken = await request(region, signal, 'sign-in/tfa', { tfaKey, tfaCode },
-    { 'x-bbl-csrf-token': csrf, Cookie: 'bbl_csrf_token=' + csrf }, true)
+    { 'x-bbl-csrf-token': csrf, Cookie: 'bbl_csrf_token=' + csrf }, true, logFallback)
   if (accessToken === null) return null
   if (!accessToken) throw new CloudError('Challenge failed', 400)
   return { accessToken }

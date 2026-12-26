@@ -25,15 +25,21 @@ const density = {
   PA: 1.14, 'PA-CF': 1.35, 'PA-GF': 1.36, PVA: 1.23, HIPS: 1.04
 }
 
-export function identify(tray, flags) {
-  const uuid = tag(tray?.tray_uuid)
-  if (!/^[a-f0-9]{32}$/.test(uuid) || /^0+$/.test(uuid)) return
+export function describeTray(tray) {
   const family = tag(tray.tray_info_idx)
   const variant = lookup('variantId', tag(tray.tray_id_name))
     .find(row => !family || tag(row.fila_id) === family)
   const type = tag(tray.tray_type).toUpperCase()
   const name = variant?.fila_type || filamentName(family) || type
   const color = rgb(tray.tray_color) || rgb(variant?.fila_color[0])
+  return { name: name.slice(0, 64), color }
+}
+
+export function identify(tray, flags) {
+  const uuid = tag(tray?.tray_uuid)
+  if (!/^[a-f0-9]{32}$/.test(uuid) || /^0+$/.test(uuid)) return
+  const { name, color } = describeTray(tray)
+  const type = tag(tray.tray_type).toUpperCase()
   const material = type || name.split(' ')[0]
   const weight = number(tray.tray_weight)
   const percent = number(tray.remain)
@@ -92,7 +98,7 @@ export function inventory(url, signal, cloud = false) {
   }
 
   let ready = false
-  return async item => {
+  async function sync(item, onSpool) {
     if (!ready) {
       const fields = await api('/field/spool')
       const field = fields.find(f => f.key === 'tag')
@@ -109,6 +115,7 @@ export function inventory(url, signal, cloud = false) {
       .filter(s => tag(s.extra?.tag) === item.uuid)
     if (matches.length > 1) throw Error('Multiple spools share this RFID tag')
     const [spool] = matches
+    if (spool) onSpool?.(spool)
     if (!spool) {
       const f = await filament(api, item)
       const initial = item.weight || f.weight || 1000
@@ -119,6 +126,7 @@ export function inventory(url, signal, cloud = false) {
         filament_id: f.id, initial_weight: initial, remaining_weight: grams,
         extra
       })
+      onSpool?.(created)
       return { action: 'created', id: created.id, grams }
     }
     if (spool.archived) return { action: 'archived', id: spool.id }
@@ -150,4 +158,6 @@ export function inventory(url, signal, cloud = false) {
     }
     return { action: 'unchanged', id: spool.id }
   }
+  sync.probe = async () => Array.isArray(await api('/field/spool'))
+  return sync
 }

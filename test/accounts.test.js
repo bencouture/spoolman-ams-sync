@@ -1,5 +1,6 @@
 import { track } from '../cloud.js'
 import http from 'node:http'
+import WebSocket from 'ws'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -11,7 +12,6 @@ import { start } from '../service.js'
 import { vault } from '../vault.js'
 
 const serial = '01P123456789012'
-const secret = 'operator-sentinel-123456789'
 const issued = 1800000000000
 const tokens = (n = 1) => ({ accessToken: 'access-sentinel-' + n, refreshToken: 'refresh-sentinel-' + n, expiresIn: 100 })
 const login = { action: 'login', region: 'global', account: 'alice@example.org', password: 'password-sentinel' }
@@ -20,10 +20,8 @@ const native = global.fetch
 function setup(t) {
   const dir = mkdtempSync(tmpdir() + '/ams-')
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const env = { DATA_DIR: dir, DATA_KEY_FILE: dir + '/key', ADMIN_SECRET_FILE: dir + '/operator',
+  const env = { DATA_DIR: dir,
     ADMIN_ORIGIN: 'http://localhost:8080', ADMIN_PORT: 0, METRICS_PORT: 0, SPOOLMAN_URL: 'http://local' }
-  writeFileSync(env.ADMIN_SECRET_FILE, secret)
-  writeFileSync(env.DATA_KEY_FILE, 'ab'.repeat(32))
   let now = issued
   t.mock.method(Date, 'now', () => now)
   const calls = []
@@ -32,6 +30,7 @@ function setup(t) {
     const path = url.split('/').pop()
     const token = options.headers.Authorization
     const body = options.body && JSON.parse(options.body)
+    if (url.startsWith(env.SPOOLMAN_URL + '/api/v1/')) return mock.spoolman?.(path, body) ?? Response.json([])
     calls.push({ url, path, token, body, method: options.method })
     if (mock[path]) return mock[path](body, token)
     if (path === 'bind') return Response.json({ devices: [{ dev_id: serial }] })
@@ -58,8 +57,11 @@ async function operator(app, env) {
     return { ...data, status: res.statusCode }
   }
   assert.equal((await post({ action: 'list' })).status, 401)
-  assert.equal((await post({ action: 'unlock', secret })).status, 200)
+  const store = vault(env)
+  store.read()
+  assert.equal((await post({ action: 'unlock', secret: store.secret })).status, 200)
   await post({ action: 'list' })
+  post.headers = headers
   return post
 }
 
@@ -69,6 +71,113 @@ async function launch(t, mock, dial = () => () => {}) {
   t.after(() => app.stop())
   return app
 }
+
+test('Unraid console accepts server IPs and checks the browser origin', async t => {
+  const m = setup(t)
+  m.env.ADMIN_BIND = '0.0.0.0'
+  m.env.ADMIN_ORIGIN = 'http://0.0.0.0:3030'
+  const app = await launch(t, m)
+  assert.equal(app.admin.address().address, '0.0.0.0')
+  const url = 'http://127.0.0.1:' + app.admin.address().port
+  const host = '192.168.1.10:3030'
+  async function get(host) {
+    const [res] = await once(http.get(url, { headers: { host } }), 'response')
+    res.resume()
+    return res.statusCode
+  }
+  assert.equal(await get(host), 200)
+  assert.equal(await get('other.test:3030'), 403)
+  const post = await operator(app, { ...m.env, ADMIN_ORIGIN: 'http://' + host })
+  assert.equal((await post({ action: 'list' }, { origin: 'http://192.168.1.11:3030' })).status, 403)
+})
+
+test('startup logs the same encrypted unlock secret after saving an account and restarting', async t => {
+  const m = setup(t)
+  const secrets = []
+  t.mock.method(console, 'log', line => {
+    const event = JSON.parse(line)
+    if (event.event === 'operator_secret') secrets.push(event.secret)
+  })
+  const app = await launch(t, m)
+  assert.match(secrets[0], /^[a-f0-9]{64}$/)
+  const post = await operator(app, m.env)
+  assert.equal((await post({ action: 'unlock', secret: secrets[0] })).status, 200)
+  await post({ action: 'list' })
+  assert.equal((await post(login)).status, 200)
+  await app.stop()
+  const store = vault(m.env)
+  assert.equal(store.read().length, 1)
+  assert.equal(store.secret, secrets[0])
+  assert.ok(!readFileSync(m.env.DATA_DIR + '/accounts.enc').includes(secrets[0]))
+  await launch(t, m)
+  assert.deepEqual(secrets, [store.secret, store.secret])
+})
+
+test('dashboard tracks Spoolman connectivity and retains successful sync totals', async t => {
+  const m = setup(t)
+  m.env.SPOOLMAN_URL = 'http://127.0.0.1'
+  let receive, probe, spool, cloud
+  const interval = global.setInterval
+  t.mock.method(global, 'setInterval', (fn, ms) => {
+    if (ms === 10000) probe = fn
+    return interval(fn, ms)
+  })
+  const app = await launch(t, m, (host, id, password, callback, tls, settings) => {
+    cloud = settings
+    receive = callback
+    return () => {}
+  })
+  const post = await operator(app, m.env)
+  const status = async () => (await post({ action: 'list' })).spoolman
+  assert.deepEqual(await status(), { discovered: true, connected: true, ip: '127.0.0.1', created: 0, grams: 0 })
+  m.spoolman = () => new Response(null, { status: 503 })
+  await probe()
+  assert.equal((await status()).connected, false)
+  assert.match((await status()).error, /HTTP 503/)
+  assert.equal((await status()).discovered, true)
+  m.spoolman = (path, body) => {
+    if (path === 'spool?allow_archived=true') return Response.json(spool ? [spool] : [])
+    if (path === 'spool') spool = { ...body, id: 1 }
+    if (path === '1') Object.assign(spool, body)
+    return Response.json(body ? { id: 1 } : [])
+  }
+  await probe()
+  await post(login)
+  const url = 'ws://127.0.0.1:' + app.admin.address().port + '/live'
+  const headers = { host: new URL(m.env.ADMIN_ORIGIN).host, origin: m.env.ADMIN_ORIGIN, cookie: post.headers.cookie }
+  for (const invalid of [{ cookie: '' }, { origin: 'https://other.test' }]) {
+    const rejected = new WebSocket(url, { headers: { ...headers, ...invalid } })
+    await assert.rejects(once(rejected, 'open'), /403/)
+  }
+  const socket = new WebSocket(url, { headers })
+  const message = async () => JSON.parse((await once(socket, 'message'))[0])
+  await message()
+  const change = message()
+  cloud.slots({ ams: [{ id: '0', tray: [{ id: '0', tray_type: 'PLA', tray_color: '123456FF' }] }] })
+  assert.equal((await change).accounts[0].printers[0].ams[0][1][0].color, '123456')
+  cloud.status(true)
+  cloud.nextSync(issued + 60000)
+  let latest
+  socket.on('message', data => { latest = JSON.parse(data) })
+  const item = { uuid: '1'.repeat(32), name: 'PLA', material: 'PLA', color: 'FFFFFF', weight: 1000 }
+  receive(item, { serial, ams: 0 })
+  await turn()
+  const usage = { id: 1, active: true, start: 0, baseline: 0, progress: 50, total: 25 }
+  receive({ ...item, usage }, { serial, ams: 0 })
+  await turn()
+  receive({ ...item, usage }, { serial, ams: 0 })
+  await turn()
+  const expected = { discovered: true, connected: true, ip: '127.0.0.1', created: 1, grams: 12.5 }
+  await t.waitFor(() => assert.deepEqual(latest?.spoolman, expected))
+  assert.equal(latest.accounts[0].lastSync, issued)
+  assert.equal(latest.accounts[0].nextSync, issued + 60000)
+  assert.deepEqual(latest.accounts[0].printers[0].ams[0].slice(2), [issued, issued + 60000])
+  assert.deepEqual(await status(), expected)
+  await app.stop()
+  const restarted = await launch(t, m)
+  const next = await operator(restarted, m.env)
+  assert.deepEqual((await next({ action: 'list' })).spoolman, expected)
+})
 
 test('operator boundary, one-use email challenge, cancel, expiry, regional authenticator and redaction', async t => {
   const m = setup(t)
@@ -103,7 +212,7 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   m.login = () => Response.json({ loginType: 'tfa', tfaKey: 'key-sentinel' })
   m.csrf = () => new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } })
   const blocked = await post({ ...login, region: 'cn' })
-  assert.match((await post({ ...verify, attempt: blocked.attempt })).error, /Cloudflare challenge/)
+  assert.equal((await post({ ...verify, attempt: blocked.attempt })).challenge, 'verifyCode')
   m.csrf = () => new Response(null, { status: 204, headers: { 'set-cookie': 'bbl_csrf_token=csrf-sentinel' } })
   m.tfa = body => {
     assert.deepEqual(body, { tfaKey: 'key-sentinel', tfaCode: '001234' })
@@ -112,7 +221,7 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   const china = await post({ ...login, region: 'cn', name: '<img onerror=alert(1)>' })
   assert.equal(china.challenge, 'tfa')
   assert.equal((await post({ ...verify, attempt: china.attempt })).status, 200)
-  assert.ok(m.calls.filter(c => c.url.includes('bambulab.cn')).length === 7 && m.calls.filter(c => ['csrf', 'tfa'].includes(c.path)).every(c => new URL(c.url).hostname.endsWith('bambulab.cn')))
+  assert.ok(m.calls.filter(c => c.url.includes('bambulab.cn')).length === 8 && m.calls.filter(c => ['csrf', 'tfa'].includes(c.path)).every(c => new URL(c.url).hostname.endsWith('bambulab.cn')))
   const list = await post({ action: 'list' })
   assert.equal(list.accounts.length, 2)
   assert.match(list.accounts[1].issues.join(), /timing unknown/)
@@ -120,7 +229,7 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   assert.doesNotMatch(metrics + JSON.stringify(list) + readFileSync(m.env.DATA_DIR + '/accounts.enc'), /sentinel|alice@/)
 })
 
-test('blank password requests a regional code without submitting a password', async t => {
+test('sign-in defaults to a regional code without submitting a password', async t => {
   const m = setup(t)
   const post = await operator(await launch(t, m), m.env)
   m.code = m.sendsmscode = () => Response.json({})
@@ -131,7 +240,7 @@ test('blank password requests a regional code without submitting a password', as
     ['global', login.account, 'email', 'https://api.bambulab.com/v1/user-service/user/sendemail/code'],
     ['cn', phone, 'phone', 'https://bambulab.cn/api/v1/user-service/user/sendsmscode']
   ]) {
-    const challenge = await post({ ...login, password: '', account, region })
+    const challenge = await post({ action: 'login', account, region })
     assert.equal(challenge.challenge, 'verifyCode')
     assert.equal(m.calls.at(-1).url, url)
     assert.deepEqual(m.calls.at(-1).body, { [field]: account, type: 'codeLogin' })
@@ -144,24 +253,38 @@ test('blank password requests a regional code without submitting a password', as
   assert.equal(m.calls.filter(c => c.path === 'login').length, 2)
 })
 
-test('switches to a fresh email challenge after CSRF failure or explicit choice after Cloudflare', async t => {
+test('auth diagnostics identify the failed request without logging credentials or provider bodies', async t => {
+  const m = setup(t)
+  const post = await operator(await launch(t, m), m.env)
+  const logs = t.mock.method(console, 'log', () => {})
+  m.login = () => Response.json({ loginType: 'tfa', tfaKey: 'key-sentinel' })
+  m.csrf = () => new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } })
+  m.code = () => new Response('private-sentinel', { status: 429, headers: { 'retry-after': '60' } })
+  const { attempt } = await post(login)
+  assert.match((await post({ action: 'verify', attempt, code: '001234' })).error, /Could not send/)
+  const [otp, email] = logs.mock.calls.map(call => JSON.parse(call.arguments[0]))
+  assert.equal(otp.endpoint, 'https://bambulab.com/api/csrf')
+  assert.equal(otp.status, 403)
+  assert.equal(otp.cloudflareChallenge, true)
+  assert.equal(email.step, 'send_email')
+  assert.equal(email.status, 429)
+  assert.equal(email.retryAfterMs, 60000)
+  assert.doesNotMatch(JSON.stringify([otp, email]), /sentinel|alice|001234/)
+})
+
+test('switches to a fresh email challenge after CSRF failure including Cloudflare', async t => {
   const m = setup(t)
   const post = await operator(await launch(t, m), m.env)
   let session = 0
   m.login = body => body.code ? Response.json(tokens(++session)) : Response.json({ loginType: 'tfa', tfaKey: 'key' })
-  m.code = () => Response.json({})
+  m.code = () => new Response('', { status: 200 })
   for (const mode of ['cloudflare', 'no cookie', 'missing_cookie']) {
     m.csrf = () => mode === 'cloudflare' ?
       new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } }) :
       new Response(null, { status: 204, headers: mode === 'no cookie' ? {} : { 'set-cookie': 'bbl_csrf_token=test' } })
     m.tfa = () => new Response('missing_cookie', { status: 403 })
     const verify = { action: 'verify', code: '123456', attempt: (await post(login)).attempt }
-    let next = await post(verify)
-    if (mode === 'cloudflare') {
-      assert.match(next.error, /Cloudflare/)
-      assert.equal(m.calls.at(-1).path, 'csrf')
-      next = await post({ action: 'useCode', attempt: verify.attempt })
-    }
+    const next = await post(verify)
     assert.equal(next.challenge, 'verifyCode')
     assert.equal(m.calls.at(-1).path, 'code')
     assert.equal((await post(verify)).status, 400)
@@ -190,6 +313,12 @@ test('timer rotates twice, restarts with durable credentials and transfers one s
   const list = async () => (await post({ action: 'list' })).accounts
   const [a] = await list()
   assert.equal((await list()).length, 1)
+  const cloud = dials.at(-1).cloud
+  cloud.status(true)
+  cloud.nextSync(Date.now() + 60000)
+  assert.equal((await list())[0].nextSync, Date.now() + 60000)
+  cloud.status(false)
+  assert.equal((await list())[0].nextSync, undefined)
   m.advance(20000)
   await discover()
   assert.equal((await list())[0].next, a.next)
@@ -312,8 +441,9 @@ test('private atomic storage preserves old file on failure and fails closed on c
   writeFileSync(path, original.subarray(0, 20))
   assert.ok(accounts(m.env, () => {}, () => {}).problem)
   writeFileSync(path, original)
-  rmSync(m.env.DATA_KEY_FILE)
+  rmSync(dir + '/key')
   assert.ok(accounts(m.env, () => {}, () => {}).problem)
+  assert.throws(() => statSync(dir + '/key'), { code: 'ENOENT' })
   assert.deepEqual(readFileSync(path), original)
 })
 

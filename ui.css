@@ -18,5 +18,13 @@ form button:first-of-type,#add { color:white; background:#006850 }
 #notice,#problem,.warning { color:#903513 }
 dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:1rem; padding:1rem 0; border-block:1px solid #d4e1dc }
 dt { font-size:.85rem; color:#506d67 }
+.sync-times { margin-bottom:0 }
+.sync-times + .slots { margin-top:0; border-top:0 }
 dd { margin:0 }
 article button { margin-right:.5rem }
+.slots { grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); margin-top:.5rem }
+.slots small { display:block; color:#506d67; margin-top:.25rem }
+.slots .remaining { color:#153d37; font-weight:600 }
+h3 { font-size:1rem; margin-bottom:0 }
+.printer-status { color:#506d67; font-size:.85rem; font-weight:400 }
+.swatch { display:inline-block; width:1em; height:1em; border:1px solid #71827e; border-radius:50%; margin-right:.4em; vertical-align:middle }
