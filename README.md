@@ -1,105 +1,180 @@
 # Spoolman AMS Sync
 
-**Touch-free filament tracking for Spoolman and Bambu Lab AMS.** Load a tagged roll, close the lid and get back to printing. Your inventory follows the roll, even when it moves to another slot or printer.
+[![Test and publish](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml) · [Quick start](#quick-start) · [Unraid](#unraid) · [Sign in with Bambu](#sign-in-with-bambu)
 
-Spoolman AMS Sync finds printers linked to your Bambu Cloud account or advertised on your LAN, reads every reported AMS tray and creates missing Bambu Lab vendors, filaments and spools. It recognizes rolls already loaded at startup. No Home Assistant, scanner or tray assignment screen.
+**Load a tagged roll into your Bambu Lab AMS and print as usual.** Spoolman AMS Sync adds the roll to [Spoolman](https://github.com/DonutFab/Spoolman) and subtracts the estimated grams you use as you print. It picks up rolls you already have loaded, too.
 
-## Managed Bambu Cloud accounts (unreleased)
+Move a roll to another slot or printer and it keeps the same Spoolman record. The app reads the roll’s RFID tag, so you never have to assign slots by hand. It skips rolls without a readable ID.
 
-Build the working tree locally. Use one process per Spoolman inventory. Stop any previous sync container before switching. Reuse the data volume on upgrades.
+One Docker container runs in the background. You can keep using Bambu Cloud and close the browser once you’ve signed in.
 
-```sh
-docker build -t ams-managed .
-docker volume create ams-accounts
-```
+![Status page with two connected AMS units and eight rolls. Green PLA Basic has 624 g left in slot 1 of AMS 1.](docs/status.png)
 
-Start the container with a trusted Spoolman URL reachable from Docker.
+*The screenshots use the app’s own pages with test data.*
+
+## Quick start
+
+You’ll need Docker, a running Spoolman server, and a printer linked to your Bambu account. Enable RFID reading and **Update remaining capacity** on the printer.
+
+Run this on the computer where you’ll open the browser. Replace `http://192.168.1.10:8000` with the address Docker can use to reach Spoolman. Leave off `/api/v1`. If Spoolman runs on the same computer, use its LAN address because `localhost` inside the container points to the container itself.
 
 ```sh
 docker run -d --name spoolman-ams-sync --restart unless-stopped \
   -e SPOOLMAN_URL=http://192.168.1.10:8000 \
-  -e ADMIN_ORIGIN=http://127.0.0.1:8080 -e ADMIN_BIND=0.0.0.0 \
-  -v ams-accounts:/data -p 127.0.0.1:8080:8080 \
-  -p 127.0.0.1:9464:9464 ams-managed
+  -e ADMIN_ORIGIN=http://127.0.0.1:8080 \
+  -e ADMIN_BIND=0.0.0.0 \
+  -p 127.0.0.1:8080:8080 \
+  -v ams-accounts:/data \
+  ghcr.io/bencouture/spoolman-ams-sync:latest
 ```
 
-Open [the private console](http://127.0.0.1:8080) using that exact host. Run `docker logs spoolman-ams-sync` and copy the `secret` from the latest `operator_secret` event to unlock the console. The app generates it on first startup and logs it on each restart. Keep the logs private. Choose **Add Bambu account** and select the correct region. Enter your Bambu email address and choose **Send sign-in code**. Enter the code from your email. Mainland China phone numbers receive the code by SMS.
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080) using that exact address. [Unlock the page and sign in](#sign-in-with-bambu).
 
-Resends require an explicit click and a minute between requests. Challenges expire in five minutes. The operator session lasts one hour from unlock. **Lock** ends it immediately. Closing the page leaves synchronization running. **Remove** deletes local account credentials without revoking provider access or changing inventory or print history.
+> [!IMPORTANT]
+> Run one copy per Spoolman inventory. Turn off other tools that subtract filament for the same prints so you don’t count usage twice.
 
-Setting `ADMIN_ORIGIN` selects managed cloud mode even with zero accounts. Omit token and LAN settings. `ADMIN_PORT` defaults to 8080. On host networking **omit ADMIN_BIND** to keep the listener on loopback. For remote use put a trusted HTTPS reverse proxy in front of the private listener, preserve Host and Origin and set `ADMIN_ORIGIN` to the exact external HTTPS origin without a trailing slash. Forwarded headers are ignored. Never expose the listener or metrics to the public internet.
+### Unraid
 
-The Unraid template uses `--user 99:100`, `ADMIN_BIND=0.0.0.0`, `ADMIN_ORIGIN=http://0.0.0.0:3030` and `-p 3030:8080`. Give UID 99 write access to appdata. Open the server's IP address on port 3030. This origin accepts literal IP addresses on that port. For a hostname, set the exact browser origin. Use HTTP only on a trusted network because credentials and session cookies travel in plain text.
+<details>
+<summary>Use the Unraid template instead of the Docker command</summary>
 
-The app creates a private encryption key in `/data/key` and stores accounts and the unlock secret together in `/data/accounts.enc` using AES-256-GCM. Back up the whole directory and protect the backup. Anyone with both files can decrypt the accounts. On upgrade, keep the existing `DATA_KEY_FILE` mount or copy the original key to `/data/key` before startup. The first start upgrades the old account array and imports a 64-character lowercase hexadecimal secret from `ADMIN_SECRET_FILE` if configured. Otherwise it generates a new unlock secret. If the key is missing, restore it from backup. Passwords, verification codes and operator sessions are never stored on disk by the app.
+Use the [Unraid template](spoolman-ams-sync.xml). Fill in **Spoolman URL** even though the template marks it optional. The app needs it at startup. Give user ID 99 write access to the appdata directory.
 
-### Renewal and release status
+Start the container and open its **WebUI** at your server’s IP address on port **3030**. If you change the port, update **Console origin** to match. For a hostname, enter the exact browser origin without a trailing slash.
 
-**Automatic renewal is incomplete pending live provider verification.** [OpenBambuAPI](https://github.com/Doridian/OpenBambuAPI/blob/main/cloud-http.md#post-v1user-serviceuserrefreshtoken) reports persistent refresh rejections. Neither global nor mainland China sign-in, rotation or uninterrupted hardware printing has been verified here. The local tests simulate both regions, email and authenticator challenges, two successive rotations, shared-printer transfers and container restart. Before release, verify each region with an authorized test account and a real print spanning renewal. Record only status codes, field names, time units and expiry changes.
+Use this HTTP setup only on a trusted network. Anyone who can read the traffic can see your sign-in code and session cookie.
 
-For a known lifetime the app schedules a refresh POST just before 25% elapsed, flags unresolved renewal at 40% and records a missed deadline at 50%. Restart and discovery preserve absolute deadlines. A changed access token must pass regional UID verification and have a later expiry when the prior expiry is known. Unknown-age credentials trigger an immediate attempt when possible. Watch for **Sign in again** if credentials are missing, rejected, unchanged, require MFA or an interrupted request may have consumed a rotating token. A working access token continues until revoked or expired. Safe retries use backoff and respect Retry-After. No automatic password or code replay.
+</details>
 
-One account owns each shared printer subscription until it loses eligibility. A discovery outage preserves existing bindings. A replacement owner must have access to the matching cloud task for usage tracking. Monitor `ams_accounts` by state, `ams_renewals_total` by result (including missed), and `ams_min_expiry_seconds` (-1 if unknown). A renewal attempt and a verified replacement produce separate log events.
+## Sign in with Bambu
 
-## Headless Bambu Cloud with a static token
+### 1. Unlock the local page
 
-**Keep your printer online.** Set your Spoolman URL and a Bambu Cloud access token. The container discovers your account’s printers and subscribes to status reports over TLS. No LAN-only mode, printer IP, LAN access code or host networking is needed.
-
-Use a current access token from your own authenticated Bambu account. Supply the raw token without a Bearer prefix. Treat it like a password. This mode leaves credential renewal to the operator. Replace expired tokens and recreate the container if the logs show authentication failures.
+Open the container logs in Unraid or run this command.
 
 ```sh
-export SPOOLMAN_URL=http://192.168.1.10:8000
-read -rs -p 'Bambu Cloud access token: ' BAMBU_TOKEN
-export BAMBU_TOKEN
-docker run -d --name spoolman-ams-sync -p 127.0.0.1:9464:9464 \
-  -e SPOOLMAN_URL -e BAMBU_TOKEN \
-  ghcr.io/bencouture/spoolman-ams-sync:latest
-docker logs -f spoolman-ams-sync
+docker logs spoolman-ams-sync
 ```
 
-Look for `cloud_printer`, `connected` and `created` events. Account discovery repeats every two minutes. Allow outbound HTTPS and MQTT over TLS (TCP 8883). Spoolman remains on your network. The integration uses unofficial Bambu Cloud endpoints that can change.
+Find the latest line containing `operator_secret`. Copy the value of `secret` without the quotes, paste it into **Operator secret**, and click **Unlock accounts**. This key opens your local settings. Keep the logs private.
 
-### How print usage works
+<img src="docs/unlock.png" width="432" alt="Operator sign-in with the Operator secret field and Unlock accounts button">
 
-For a cloud print, the service matches the printer serial and task ID to the slicer's per-tray weights. A 40 g print at 25% productive progress deducts an estimated 10 g. If it finishes, only the remaining 30 g is deducted. A failed job retains its last observed usage. Preparation progress is excluded when detected. Multi-material progress is proportional per tray, so short or interrupted prints are approximate.
+### 2. Ask Bambu for a code
 
-The Spoolman `ams_usage` text field records the latest task and progress with the weight in a single update. Repeat reports and restarts can resume that task. AMS estimates initialize new rolls in cloud mode. They never overwrite print deductions. Unmapped trays, SD card jobs, prints missed entirely while offline and tasks without cloud weights cannot reliably be charged. There is no historical backfill or separate print-history database.
+Check that Spoolman shows **Connected**, then click **Add Bambu account**. Choose your account’s region and enter your Bambu email address. The display name is optional. Click **Send sign-in code**.
 
-## Optional local mode
+<img src="docs/login.png" width="432" alt="Add Bambu account with Global selected and a sample email address">
 
-Omit `BAMBU_TOKEN` and `ADMIN_ORIGIN` and use `--network host -e SPOOLMAN_URL -e BAMBU_ACCESS_CODE` on Linux instead of the cloud run options. Enable LAN MQTT access, RFID reading and **Update remaining capacity**. This mode tracks reported remaining grams or calibrated percentages. It does not use cloud task data. Firmware must permit local status reports and the `pushall` status request.
+### 3. Enter the code
 
-With only `SPOOLMAN_URL`, the service lists discovered LAN printers in the logs. Discovery cannot supply the access code. Add credentials and recreate the container once.
+Check your email and enter the code within five minutes. If you used a mainland China phone number, check your text messages instead. Click **Verify**. You can request another code after a minute.
 
-| Environment variable | Purpose |
-| --- | --- |
-| `SPOOLMAN_URL` | Required base URL, without `/api/v1`. Use a trusted server with write access. |
-| `BAMBU_TOKEN` | Bambu Cloud access token. Use alone without local printer settings. |
-| `BAMBU_REGION` | Cloud region, `global` (default) or `cn`. |
-| `BAMBU_ACCESS_CODE` | Default code for **every** discovered printer. Use only on a trusted single-printer network. |
-| `BAMBU_ACCESS_CODES` | JSON map, e.g. `{"01P123456789012":"12345678","01P123456789013":"87654321"}`. Omit the default code to restrict connections to listed serials. |
-| `BAMBU_HOST` | Optional single IP or hostname. Disables discovery and requires `BAMBU_ACCESS_CODE`. The TLS certificate supplies the serial. |
-| `METRICS_PORT` | Prometheus HTTP port, default 9464. Restrict access to your monitoring network. |
+<img src="docs/verify.png" width="432" alt="Verify sign-in with an example six-digit email code and the Resend code option">
 
-LAN discovery listens on UDP 1990 and 2021 and joins 239.255.255.250. Allow TCP 8883 to printers. Across VLANs or Docker bridge networks, use `-e BAMBU_HOST=printer.local` (or an IP) with a resolvable address. Replace `--network host` with `-p 9464:9464` for bridge mode. LAN TLS uses Bambu's printer CA bundle and checks the advertised serial.
+### Check your first roll
 
-## What gets tracked
+Look for **Connected** next to your printer’s serial number. Match a slot’s color to a roll in your AMS, then open Spoolman and look for that spool. You don’t need to start a print.
 
-- A nonzero 32-digit hexadecimal `tray_uuid` identifies a physical roll. Untagged and unidentified trays are skipped. Two identical untagged rolls cannot be distinguished automatically.
-- Spoolman keeps the identity in its `tag` text extra field, created automatically. Existing SpoolmanSync tags work. Archived spools stay archived. Duplicate tags trigger an error. Untagged inventory cannot be matched reliably and may get a new record.
-- [bencouture/bambu-filaments](https://github.com/bencouture/bambu-filaments) resolves product families and variant colors offline. Reported RGB takes priority. Unknown profiles need a reported material and color. New profiles assume 1.75 mm diameter and use estimated material density.
-- Reported grams take priority over calibrated remaining percentage. Percentage uses nominal capacity, falling back to filament weight or 1 kg. Without a reading, a new spool starts full. In local mode small prints may take time to register.
-- Weight only decreases. Repeated reports and retries cannot double-count a print. An erroneous low reading needs a correction in Spoolman after the sensor settles. Run one writer per inventory and disable overlapping usage trackers. No changes to tray assignments or locations.
+Click **Lock** or close the tab. Sync keeps running. The app tries to renew your Bambu session automatically. If Bambu declines the request, use **Sign in again** on the account card.
 
-The service requests a snapshot on connection and every minute, and processes incoming tagged tray reports between snapshots. MQTT retries every 15 seconds. A failed API call is retried on a subsequent report. SIGTERM and SIGINT stop intake and allow up to 7.5 seconds for the active sync.
+## What happens when you swap rolls?
 
-## Operations and development
+In the first screenshot, the green PLA sits in slot 1 of AMS 1. After the swap, you’ll find it in slot 4 of AMS 2 where the yellow PLA used to be. The green roll still has **624 g** left. **Loaded** shows when you put it in the new slot. **First seen** tells you when Spoolman first recorded it.
 
-JSON logs go to stdout. Scrape `/metrics` for `ams_print_grams_total`, `ams_connected_printers`, `ams_sync_total` by action, `ams_errors_total` by source and `ams_last_sync_seconds`. If connected but no spools appear, verify RFID and remaining capacity settings, then check the logs for API errors.
+![After the swap, yellow PLA has 912 g in AMS 1 and green PLA has 624 g in AMS 2.](docs/swap.png)
 
-Use Node 24 and OpenSSL. Run `npm ci && npm test` for coverage, including local UDP, a temporary TLS MQTT broker and simulated Bambu Cloud and Spoolman APIs. Build locally with `docker build -t spoolman-ams-sync .` and substitute that image in the command above.
+## How accurate are the weights?
 
-Every push and pull request runs tests and a Docker smoke check. Successful main pushes publish linux/amd64 and linux/arm64 images to GHCR with latest, commit SHA and `v1.0.<run number>` tags and create the matching Git tag.
+For cloud prints, the app uses the slicer’s weight estimate for each tray. If a print needs 40 g and gets a quarter of the way through, the app subtracts about 10 g. If it finishes, it subtracts the other 30 g. If you cancel, Spoolman keeps the last estimate.
+
+For multicolor jobs, the app applies the same progress percentage to each roll. That can throw off the estimate if you stop early and one color only appears near the end.
+
+> [!NOTE]
+> Send prints through Bambu Cloud with AMS slots mapped for the most reliable tracking. The app can miss usage on SD card prints or jobs without tray weights. It can’t recover a print that ran entirely while sync was offline.
+
+<details>
+<summary>How the app matches existing spools and sets starting weights</summary>
+
+The app looks up each roll’s unique ID in Spoolman’s `tag` field. It creates that field if needed and recognizes existing SpoolmanSync tags. It leaves archived spools alone and reports duplicate tags. If you entered a spool by hand without a tag, the app may create a second record.
+
+For new rolls, the app uses the AMS weight in grams when available. Otherwise it uses the remaining percentage and roll capacity, or assumes a full roll if it has no reading. It looks up filament details locally with [bambu-filaments](https://github.com/bencouture/bambu-filaments).
+
+In cloud mode, later AMS readings don’t overwrite print deductions. The app saves progress in Spoolman’s `ams_usage` field so it can resume after a restart. If a starting weight was too low, correct it in Spoolman.
+
+</details>
+
+## Setup and troubleshooting
+
+<details>
+<summary>Spoolman won’t connect, or a roll is missing</summary>
+
+- **Spoolman disconnected**. Check that the container can reach `SPOOLMAN_URL` and write to Spoolman.
+- **No printers discovered**. Check the account region and make sure the printer appears in that Bambu account. Discovery repeats every two minutes. Allow outbound HTTPS and MQTT over TLS on TCP port 8883.
+- **Missing roll**. Check that the printer reads the RFID tag. The app requests a fresh status report every minute. Check the container logs for duplicate tags or Spoolman errors.
+- **Shared printer**. Only one account tracks it at a time. That account needs access to the cloud print task to read its weights.
+
+</details>
+
+<details>
+<summary>Backups, updates, and account access</summary>
+
+Keep the `ams-accounts` volume when you replace the container. Back up all of `/data` together. Anyone with both `key` and `accounts.enc` can read the saved accounts. If you previously set `DATA_KEY_FILE`, keep the original mount or copy that key to `/data/key` before startup.
+
+Your session expires an hour after you unlock the page. You can find the same unlock secret in the startup logs after a restart. **Remove** deletes the local credentials and leaves your Spoolman history and Bambu access intact.
+
+For remote access, use a private HTTPS reverse proxy. Set `ADMIN_ORIGIN` to the exact browser origin without a trailing slash. Preserve Host and Origin and enable WebSockets for `/live`. With host networking, omit `ADMIN_BIND` to keep the page on loopback. Keep the console and metrics off the public internet.
+
+</details>
+
+<details>
+<summary>Run locally without Bambu Cloud</summary>
+
+On Linux, enable LAN MQTT access on your printer. Set `BAMBU_ACCESS_CODE` in your shell to the printer’s LAN access code. Use this command in place of the quick start.
+
+```sh
+docker run -d --name spoolman-ams-sync --restart unless-stopped \
+  -e SPOOLMAN_URL=http://192.168.1.10:8000 \
+  -e BAMBU_HOST=192.168.1.20 -e BAMBU_ACCESS_CODE \
+  ghcr.io/bencouture/spoolman-ams-sync:latest
+```
+
+Replace both addresses. Local mode skips the account page and uses the printer’s remaining weight or calibrated percentage. Small prints may take a while to show up. Your firmware must allow local status requests.
+
+For LAN discovery, omit `BAMBU_HOST` and add `--network host`. Allow UDP ports 1990 and 2021 and TCP port 8883. A single access code applies to every discovered printer. For multiple printers, use `BAMBU_ACCESS_CODES` instead with a JSON map such as `{"01P123456789012":"12345678","01P123456789013":"87654321"}`. Restrict metrics port 9464 to your trusted network.
+
+</details>
+
+<details>
+<summary>Use a Bambu Cloud token without the account page</summary>
+
+Keep `SPOOLMAN_URL` and replace the quick start’s admin settings, port mapping, and volume with `-e BAMBU_TOKEN`. Export your raw token in the shell first, without a Bearer prefix. For mainland China, add `-e BAMBU_REGION=cn`. Keep the token private and recreate the container with a new one when it expires.
+
+</details>
+
+## Footprint and testing
+
+The Alpine Linux image runs as a non-root user on x86-64 and ARM64. The local x86-64 build of v1.0.6 took about 190 MB on disk. Spoolman holds the inventory, so you don’t need another database.
+
+[GitHub Actions](.github/workflows/build.yml) runs the [test suite](test/) on every push and pull request. At v1.0.6, all 35 tests passed with 97.9% line coverage in a local run. Tests use a local MQTT broker over TLS and simulate the Bambu Cloud and Spoolman APIs. The [container check](.github/smoke.sh) signs in with a test account and restarts the container to check that it remembers the account. It also checks metrics and clean shutdown. Passing builds on `main` publish to [GHCR](https://github.com/bencouture/spoolman-ams-sync/pkgs/container/spoolman-ams-sync).
+
+The app uses unofficial Bambu Cloud endpoints that can change. The tests simulate token renewal. Live renewal still needs verification in both regions.
+
+<details>
+<summary>Run the checks or collect metrics</summary>
+
+With Node.js 24, OpenSSL, and Docker installed, run these commands from the repository root.
+
+```sh
+npm ci --ignore-scripts
+npm test
+docker build -t sync .
+sh .github/smoke.sh
+```
+
+For Prometheus, add `-p 127.0.0.1:9464:9464` to the quick start and scrape `http://127.0.0.1:9464/metrics`. Set `METRICS_PORT` to change the internal port.
+
+</details>
 
 ## Credits
 
