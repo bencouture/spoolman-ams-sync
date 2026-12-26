@@ -2,7 +2,7 @@
 
 [![Test and publish](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/bencouture/spoolman-ams-sync/actions/workflows/build.yml) · [Quick start](#quick-start) · [Unraid](#unraid) · [Sign in with Bambu](#sign-in-with-bambu)
 
-**Load a tagged roll into your Bambu Lab AMS and print as usual.** Spoolman AMS Sync adds the roll to [Spoolman](https://github.com/DonutFab/Spoolman) and subtracts the estimated grams you use as you print.
+**Load an RFID tagged roll into your Bambu Lab AMS and print as usual.** Spoolman AMS Sync adds the roll to [Spoolman](https://github.com/DonutFab/Spoolman) and subtracts the estimated grams you use as you print.
 
 Move a roll to another slot or printer and it keeps the same Spoolman record. The app reads the roll’s RFID tag, so you never have to assign slots by hand. It skips rolls without a readable ID.
 
