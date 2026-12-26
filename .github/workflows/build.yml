@@ -3,12 +3,22 @@ on:
   push:
     branches-ignore: ['nightly/**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.head_ref != 'nightly/upgrade'
     runs-on: ubuntu-latest
     steps:
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -22,7 +32,9 @@ jobs:
   publish:
     concurrency: publish-${{ github.ref }}
     needs: test
-    if: github.event_name == 'push' && github.ref_type == 'branch'
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'branch') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write

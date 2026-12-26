@@ -3,21 +3,20 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 4 * * *'
-  workflow_run:
-    workflows: [Test and publish]
-    types: [completed]
-    branches: ['nightly/**']
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
+  actions: write
 jobs:
   update:
-    if: github.event_name != 'workflow_run' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     concurrency: nightly-update
+    timeout-minutes: 45
     runs-on: ubuntu-latest
+    env:
+      BRANCH: nightly/upgrade
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -32,40 +31,39 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Dockerfile package.json package-lock.json
-          git commit -m "Refresh base image and dependencies for v$version"
-          echo "branch=nightly/v$version" >> "$GITHUB_OUTPUT"
-      - name: Open update PR
-        if: steps.update.outputs.branch != ''
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test, merge and start the main build
+        if: steps.update.outputs.version != ''
         env:
-          GH_TOKEN: ${{ secrets.UPDATE_TOKEN }}
-          BRANCH: ${{ steps.update.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.update.outputs.version }}
         run: |
-          existing=$(gh pr list --head "$BRANCH" --base main --json number --jq '.[0].number')
-          if [[ -n "$existing" ]]; then
-            echo "Update PR #$existing already open"
-            exit 0
-          fi
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$BRANCH"
-          gh pr create --base main --head "$BRANCH" --fill
+          dispatch() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/dispatches" \
+              -f ref="$1" -f "inputs[expected_sha]=$2" --jq .workflow_run_id
+          }
 
-  merge:
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
-    steps:
-      - name: Merge the tested update
-        env:
-          GH_TOKEN: ${{ secrets.UPDATE_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          pr=$(gh pr list --head "$BRANCH" --base main --json number,headRefOid \
-            --jq ".[] | select(.headRefOid == \"$SHA\") | .number")
+          pr=$(gh pr list --head "$BRANCH" --base main --json number --jq '.[0].number')
           if [[ -n "$pr" ]]; then
-            gh pr merge "$pr" --merge --match-head-commit "$SHA"
+            git fetch origin "$BRANCH"
+            git diff --exit-code "$GITHUB_SHA" FETCH_HEAD -- . ':!Dockerfile' ':!package.json' ':!package-lock.json'
+            git reset --soft FETCH_HEAD
           fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh base image and dependencies for v$VERSION"
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+          if [[ -z "$pr" ]]; then
+            url=$(gh pr create --base main --head "$BRANCH" --fill)
+            pr=${url##*/}
+          fi
+
+          sha=$(git rev-parse HEAD)
+          run=$(dispatch "$BRANCH" "$sha")
+          gh run watch "$run" --exit-status
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          merged=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" \
+            -f sha="$sha" -f merge_method=merge --jq .sha)
+          git fetch origin "$merged"
+          git diff --exit-code "$sha" "$merged"
+          dispatch main "$merged"
