@@ -24,7 +24,8 @@ function log(event, fields) {
 
 function failure(source, error, host) {
   errors.inc({ source })
-  log('error', { source, host, message: error.message, code: error.cause?.code })
+  log('error', { source, host, message: error.message, cause: error.cause?.message,
+    code: error.cause?.code || error.code, ...error.details })
 }
 
 const serialPattern = /^[A-Z0-9]{15}$/i
@@ -174,6 +175,7 @@ export function start(env, dial = printer) {
   async function checkSpoolman() {
     let status = ''
     spoolman.connected = await sync.probe().catch(error => {
+      if (!controller.signal.aborted) failure('spoolman', error, hostname)
       status = error.message.match(/returned (\d{3})$/)?.[1] || ''
       return false
     })
@@ -226,7 +228,8 @@ export function start(env, dial = printer) {
           try {
             totals?.write({ created: spoolman.created, grams: spoolman.grams })
             if (totals) spoolman.warning = undefined
-          } catch {
+          } catch (error) {
+            failure('storage', error)
             spoolman.warning = 'Cannot save sync totals'
           }
         }
@@ -315,7 +318,7 @@ export function start(env, dial = printer) {
           web?.publish()
         },
         missing: () => { p.missing = true; web?.publish() },
-        rejected: () => { if (live()) manager.renew(owner) }
+        rejected: () => { if (live() && owner.row.next <= Date.now()) manager.renew(owner) }
       })
     }
   }

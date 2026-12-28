@@ -1,18 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import prom from '@prometheus-io/client'
-import { auth, authFailure, cloudApi, CloudError } from './cloud.js'
+import { renewSession, authFailure, cloudApi, CloudError } from './cloud.js'
 import { vault } from './vault.js'
 
 const outcomes = new prom.Counter({ name: 'ams_renewals_total', help: 'Cloud renewal events', labelNames: ['result'] })
 const states = new prom.Gauge({ name: 'ams_accounts', help: 'Managed accounts by state', labelNames: ['state'] })
 const expiry = new prom.Gauge({ name: 'ams_min_expiry_seconds', help: 'Minimum known remaining lifetime or -1' })
 const storageError = 'Account storage unavailable. Check the mounted key, data and permissions.'
-const interrupted = 'Renewal interrupted. Sign in again.'
+const day = 86400000
+const renewalAge = 7 * day + 1 // Strictly older than seven days, in milliseconds.
 const validToken = value => typeof value === 'string' && /^[!-~]+$/.test(value)
 const seconds = value => Number.isSafeInteger(value) && value > 0 && value < 1e11 ? value * 1000 : 0
 
 function credentials(data) {
-  const { accessToken, refreshToken, expiresIn, refreshExpiresIn } = data
+  const { accessToken, expiresIn } = data
   if (!validToken(accessToken)) throw new CloudError('Invalid provider response')
   const now = Date.now()
   let issued = now, expires = seconds(expiresIn) ? now + seconds(expiresIn) : null
@@ -27,17 +28,8 @@ function credentials(data) {
     } catch {}
   }
   if (expires && expires <= now) throw new CloudError('Expired session')
-  const refresh = validToken(refreshToken) ? refreshToken : null
-  const refreshEnd = seconds(refreshExpiresIn) ? now + seconds(refreshExpiresIn) : null
-  const life = issued && issued <= now && expires > issued ? expires - issued : null
-  // Allow for the one-second timer interval. Avoid immediate loops on very short tokens.
-  const due = life ? issued + Math.max(1, life * (0.24 + Math.random() * 0.01) - 1000) : now
-  return {
-    accessToken, refresh, issued, expires, refreshEnd,
-    next: Math.floor(refreshEnd ? Math.min(due, now + Math.max(1, (refreshEnd - now) / 4 - 1000)) : due),
-    warning: life && issued + life * 0.4, halfway: life && issued + life / 2,
-    reason: refresh ? null : 'Renewal unsupported. Sign in again.'
-  }
+  if (!issued || issued > now) issued = now
+  return { accessToken, issued, expires, next: issued + renewalAge }
 }
 
 export function accounts(env, reconcile, log) {
@@ -48,9 +40,10 @@ export function accounts(env, reconcile, log) {
     const rows = Array.from(entries.values(), a => a.row).filter(r => r.id !== row.id)
     if (!remove) rows.push(row)
     try {
-      store.write(rows.map(r => r.inFlight ? { ...r, refresh: null, reason: interrupted } : r))
+      store.write(rows)
       problem = undefined
-    } catch {
+    } catch (error) {
+      log('storage_error', { message: error.message, code: error.code })
       problem = storageError
       throw new CloudError(problem)
     }
@@ -76,7 +69,6 @@ export function accounts(env, reconcile, log) {
     a.row.revoked = true
     try { save(a.row) } catch {}
     reconcile()
-    renew(a)
   }
 
   async function discover(a) {
@@ -121,23 +113,10 @@ export function accounts(env, reconcile, log) {
   }
 
   const suspended = r => r.revoked || (r.expires && r.expires <= Date.now())
-  function missed(r) {
-    if (!r.missed && r.halfway && Date.now() >= r.halfway) {
-      r.missed = true
-      outcomes.inc({ result: 'missed' })
-      try { save(r) } catch {}
-    }
-  }
 
   function renew(a) {
     const r = a.row
-    if (!current(a) || a.renewing || r.reason || r.retry > Date.now()) return
-    if (r.refreshEnd && r.refreshEnd <= Date.now() && !a.candidate) {
-      r.refresh = null
-      r.reason = 'Refresh expired. Sign in again.'
-      try { save(r) } catch {}
-      return
-    }
+    if (!current(a) || a.renewing || suspended(r) || r.retry > Date.now()) return
     a.renewing = true
     return rotate(a).finally(() => { a.renewing = false })
   }
@@ -146,31 +125,24 @@ export function accounts(env, reconcile, log) {
     const r = a.row
     const { signal } = a.controller
     try {
+      if (a.candidate?.expires <= Date.now()) a.candidate = null
       if (!a.candidate) {
-        // A crash after POST must never replay a possibly consumed refresh token.
-        save({ ...r, refresh: null, reason: interrupted })
-        r.inFlight = true
         log('renewal_attempt')
         outcomes.inc({ result: 'attempt' })
-        const data = await auth(r.region, signal, 'refreshtoken', { refreshToken: r.refresh })
+        const data = await renewSession(r.region, signal, r.accessToken)
         if (!current(a)) return
         if (data.loginType && !data.accessToken) throw new CloudError('Verification required', 400)
         const fresh = credentials(data)
-        if (fresh.accessToken === r.accessToken || fresh.accessToken === r.refresh || !fresh.expires || (r.expires && fresh.expires <= r.expires))
+        if (fresh.accessToken === r.accessToken || !fresh.expires || (r.expires && fresh.expires <= r.expires))
           throw new CloudError('No verified extension', 400)
-        if (fresh.refresh === r.refresh) {
-          fresh.refresh = null
-          fresh.reason = 'Refresh credential unchanged. Sign in again.'
-        }
         a.candidate = fresh
       }
       const fresh = a.candidate
       const info = await cloudApi(fresh.accessToken, r.region, signal).account()
       if (!current(a)) return
       if (info.uid !== r.uid || fresh.expires <= Date.now()) throw new CloudError('Replacement rejected', 400)
-      missed(r)
       const row = { id: r.id, name: r.name, identity: r.identity, region: r.region, uid: r.uid,
-        lastRenewal: Date.now(), previousMiss: !!r.missed, ...fresh }
+        lastRenewal: Date.now(), ...fresh }
       save(row)
       install(row, info)
       outcomes.inc({ result: 'success' })
@@ -178,29 +150,15 @@ export function accounts(env, reconcile, log) {
       reconcile()
     } catch (error) {
       if (!current(a)) return
-      const transient = error.beforeSend || error.status === 429 || error.status >= 500 ||
-        (a.candidate && !error.status) || error.message === storageError
-      if (transient) {
-        const delay = 60000 * 2 ** (r.failures || 0)
-        const lifetimeCap = r.halfway ? (r.halfway - r.issued) / 10 : 900000
-        const cap = Math.min(900000, lifetimeCap)
-        const jitter = Math.random() * 0.1
-        const wait = Math.max(1000, Math.min(cap * (1 - jitter), delay * (1 + jitter)))
-        r.failures = (r.failures || 0) + 1
-        r.retry = Math.max(error.retry || 0, Date.now() + Math.floor(wait))
-        r.next = r.retry
-        r.failure = error.status === 429 ? 'Rate limited' : 'Renewal unavailable'
-      } else {
-        r.reason = (error.status === 401 || error.status === 403 ? 'Renewal rejected' :
-          error instanceof CloudError ? error.message : 'Renewal failed') + '. Sign in again.'
-        r.refresh = null
-        a.candidate = null
-      }
-      if (a.candidate) r.refresh = null
-      r.inFlight = !!a.candidate
-      outcomes.inc({ result: transient ? 'retry' : 'failed' })
+      if (error.status && error.status < 500 && error.status !== 429) a.candidate = null
+      r.retry = error.retry || 0
+      a.checkAt = null
+      r.next = Math.max(Date.now() + day, r.retry)
+      r.failure = error.status === 429 ? 'Rate limited' :
+        error instanceof CloudError ? error.message : 'Renewal failed'
+      outcomes.inc({ result: 'retry' })
       log('bambu_renewal_error', { region: r.region, ...authFailure(error),
-        retryAt: transient ? new Date(r.retry).toISOString() : undefined })
+        retryAt: new Date(r.next).toISOString() })
       try { save(r) } catch {}
     }
   }
@@ -210,9 +168,13 @@ export function accounts(env, reconcile, log) {
     let min = Infinity
     for (const a of entries.values()) {
       const r = a.row
-      missed(r)
-      if (r.next <= Date.now() || suspended(r)) renew(a)
-      a.state = suspended(r) ? 'suspended' : r.reason || (r.warning && Date.now() >= r.warning) ? 'attention' : 'active'
+      const now = Date.now()
+      if (!a.checkAt || now >= a.checkAt) {
+        a.checkAt = now + day
+        if (r.next <= now) renew(a)
+        else a.checkAt = Math.min(a.checkAt, r.next)
+      }
+      a.state = suspended(r) ? 'suspended' : r.failure ? 'attention' : 'active'
       counts[a.state]++
       if (r.expires) min = Math.min(min, r.expires - Date.now())
     }
@@ -224,9 +186,18 @@ export function accounts(env, reconcile, log) {
   try {
     store = vault(env)
     const rows = store.read()
-    for (const row of rows) install(row.inFlight ? { ...row, refresh: null, reason: interrupted } : row)
-    if (!store.secret) store.write(rows)
-  } catch {
+    for (const row of rows) {
+      // Older vaults scheduled refresh-token requests and may carry a stale rejection.
+      if ('refresh' in row) {
+        const { id, region, uid, identity, name, lastRenewal, revoked, accessToken, expires } = row
+        const issued = row.issued || lastRenewal || Date.now()
+        install({ id, region, uid, identity, name, lastRenewal, revoked, accessToken, expires,
+          issued, next: issued + renewalAge })
+      } else install(row)
+    }
+    if (!store.secret || rows.some(row => 'refresh' in row)) store.write(Array.from(entries.values(), a => a.row))
+  } catch (error) {
+    log('storage_error', { message: error.message, code: error.code })
     entries.clear()
     store = null
     problem = storageError

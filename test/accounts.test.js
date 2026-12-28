@@ -12,8 +12,9 @@ import { start } from '../service.js'
 import { vault } from '../vault.js'
 
 const serial = '01P123456789012'
+const day = 86400000
 const issued = 1800000000000
-const tokens = (n = 1) => ({ accessToken: 'access-sentinel-' + n, refreshToken: 'refresh-sentinel-' + n, expiresIn: 100 })
+const tokens = (n = 1) => ({ accessToken: 'access-sentinel-' + n, refreshToken: 'refresh-sentinel-' + n, expiresIn: 90 * 86400 })
 const login = { action: 'login', region: 'global', account: 'alice@example.org', password: 'password-sentinel' }
 const native = global.fetch
 
@@ -27,7 +28,9 @@ function setup(t) {
   const calls = []
   const mock = { env, calls, advance: ms => { now += ms } }
   t.mock.method(global, 'fetch', async (url, options) => {
-    const path = url.split('/').pop()
+    let path = url.split('/').pop()
+    if (url.endsWith('/my/ticket/ABC123')) path = 'authorize'
+    if (url.endsWith('/user/ticket/ABC123')) path = 'exchange'
     const token = options.headers.Authorization
     const body = options.body && JSON.parse(options.body)
     if (url.startsWith(env.SPOOLMAN_URL + '/api/v1/')) return mock.spoolman?.(path, body) ?? Response.json([])
@@ -36,7 +39,9 @@ function setup(t) {
     if (path === 'bind') return Response.json({ devices: [{ dev_id: serial }] })
     if (path === 'preference') return Response.json({ uid: token.endsWith('B') ? 2 : 1 })
     if (path === 'login') return Response.json(tokens())
-    if (path === 'refreshtoken') return Response.json(tokens(Number(body.refreshToken.split('-').pop()) + 1))
+    if (path === 'ticket') return Response.json({ ticket: 'ABC123' })
+    if (path === 'authorize') return new Response('')
+    if (path === 'exchange') return Response.json(tokens(calls.filter(c => c.path === 'exchange').length + 1))
     throw Error('Unexpected provider request')
   })
   return mock
@@ -233,7 +238,7 @@ test('operator boundary, one-use email challenge, cancel, expiry, regional authe
   assert.ok(m.calls.filter(c => c.url.includes('bambulab.cn')).length === 8 && m.calls.filter(c => ['csrf', 'tfa'].includes(c.path)).every(c => new URL(c.url).hostname.endsWith('bambulab.cn')))
   const list = await post({ action: 'list' })
   assert.equal(list.accounts.length, 2)
-  assert.match(list.accounts[1].issues.join(), /timing unknown/)
+  assert.equal(list.accounts[1].next, Date.now() + 7 * day + 1)
   const metrics = await (await native('http://127.0.0.1:' + app.server.address().port + '/metrics')).text()
   assert.doesNotMatch(metrics + JSON.stringify(list) + readFileSync(m.env.DATA_DIR + '/accounts.enc'), /sentinel|alice@/)
 })
@@ -268,7 +273,8 @@ test('auth diagnostics identify the failed request without logging credentials o
   const logs = t.mock.method(console, 'log', () => {})
   m.login = () => Response.json({ loginType: 'tfa', tfaKey: 'key-sentinel' })
   m.csrf = () => new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } })
-  m.code = () => new Response('private-sentinel', { status: 429, headers: { 'retry-after': '60' } })
+  m.code = () => Response.json({ code: 429, error: 'Rate limited for alice@example.org' },
+    { status: 429, headers: { 'retry-after': '60' } })
   const { attempt } = await post(login)
   assert.match((await post({ action: 'verify', attempt, code: '001234' })).error, /Could not send/)
   const [otp, email] = logs.mock.calls.map(call => JSON.parse(call.arguments[0]))
@@ -278,6 +284,7 @@ test('auth diagnostics identify the failed request without logging credentials o
   assert.equal(email.step, 'send_email')
   assert.equal(email.status, 429)
   assert.equal(email.retryAfterMs, 60000)
+  assert.deepEqual(email.provider, { code: 429, error: 'Rate limited for [redacted]' })
   assert.doesNotMatch(JSON.stringify([otp, email]), /sentinel|alice|001234/)
 })
 
@@ -316,7 +323,7 @@ test('timer rotates twice, restarts with durable credentials and transfers one s
     dials.push(p)
     return () => { p.closed = true }
   })
-  const post = await operator(app, m.env)
+  let post = await operator(app, m.env)
   await post(login)
   assert.match((await post(login)).error, /unchanged/)
   const list = async () => (await post({ action: 'list' })).accounts
@@ -328,8 +335,12 @@ test('timer rotates twice, restarts with durable credentials and transfers one s
   assert.equal((await list())[0].nextSync, Date.now() + 60000)
   cloud.status(false)
   assert.equal((await list())[0].nextSync, undefined)
-  m.advance(20000)
+  m.advance(7 * day)
+  tick()
+  cloud.rejected()
+  assert.ok(!m.calls.some(c => c.path === 'ticket'))
   await discover()
+  post = await operator(app, m.env)
   assert.equal((await list())[0].next, a.next)
   m.advance(5000)
   tick()
@@ -337,13 +348,14 @@ test('timer rotates twice, restarts with durable credentials and transfers one s
   await turn()
   assert.equal(dials.at(-1).password, tokens(2).accessToken)
   assert.equal(m.calls.at(-1).token, 'Bearer ' + tokens(2).accessToken)
-  assert.equal(vault(m.env).read()[0].expires, issued + 125000)
-  m.advance(25000)
+  assert.equal(vault(m.env).read()[0].expires, issued + 97 * day + 5000)
+  m.advance(7 * day + 1000)
   tick()
   await turn()
   assert.equal(dials.at(-1).password, tokens(3).accessToken)
-  assert.deepEqual(m.calls.filter(c => c.path === 'refreshtoken').map(c => [c.method, c.body.refreshToken]),
-    [['POST', tokens().refreshToken], ['POST', tokens(2).refreshToken]])
+  assert.deepEqual(m.calls.filter(c => c.path === 'ticket').map(c => c.token),
+    [tokens(), tokens(2)].map(t => 'Bearer ' + t.accessToken))
+  post = await operator(app, m.env)
   m.login = () => Response.json(tokens('B'))
   assert.match((await post({ ...login, id: a.id })).error, /UID/)
   await post(login)
@@ -353,9 +365,9 @@ test('timer rotates twice, restarts with durable credentials and transfers one s
   await discover()
   assert.ok(!dials.at(-1).closed)
   const pending = Promise.withResolvers()
-  m.refreshtoken = () => pending.promise
+  m.exchange = () => pending.promise
   const renewal = post({ action: 'renew', id: a.id })
-  await t.waitFor(() => assert.equal(m.calls.at(-1).path, 'refreshtoken'))
+  await t.waitFor(() => assert.equal(m.calls.at(-1).path, 'exchange'))
   await post({ action: 'remove', confirm: true, id: a.id })
   pending.resolve(Response.json(tokens(4)))
   await renewal
@@ -377,50 +389,54 @@ async function seeded(t, data = tokens()) {
   return { m, manager, a: [...manager.entries.values()][0] }
 }
 
-test('rate limit, transient outage, escalation, missed deadline, rejected refresh and revoked access', async t => {
+test('ticket renewal uses only the access token and validates the replacement', async t => {
+  const { m, manager, a } = await seeded(t, { ...tokens(), refreshToken: undefined })
+  m.advance(1000)
+  await manager.renew(a)
+  const bearer = 'Bearer ' + tokens().accessToken
+  assert.deepEqual(m.calls.slice(2, 5).map(c => [c.method, c.path, c.token, c.body]), [
+    ['GET', 'ticket', bearer, undefined],
+    ['POST', 'authorize', bearer, { ticket: 'ABC123' }],
+    ['POST', 'exchange', undefined, { ticket: 'ABC123' }]
+  ])
+  assert.equal(vault(m.env).read()[0].accessToken, tokens(2).accessToken)
+  assert.ok(a.controller.signal.aborted)
+})
+
+test('daily retry honors rate limits and keeps the original until verification succeeds', async t => {
   const { m, manager, a } = await seeded(t)
-  m.refreshtoken = () => new Response(null, { status: 429, headers: { 'retry-after': '20' } })
-  m.advance(25000)
-  await manager.renew(a)
-  assert.equal(a.row.retry, issued + 45000)
-  m.advance(15000)
-  manager.tick()
-  assert.equal(a.state, 'attention')
-  m.refreshtoken = () => new Response(null, { status: 503 })
-  m.advance(5000)
-  await manager.renew(a)
-  assert.ok(a.row.retry <= issued + 50000)
-  m.refreshtoken = () => new Response(null, { status: 401 })
-  m.advance(5000)
+  m.ticket = () => new Response(null, { status: 429, headers: { 'retry-after': '90000' } })
+  m.advance(8 * day)
   manager.tick()
   await turn()
-  assert.ok(a.row.missed)
-  assert.match(a.row.reason, /rejected/)
-  await manager.discover()
-  assert.ok(!manager.suspended(a.row))
+  m.advance(day)
+  manager.tick()
+  assert.equal(m.calls.filter(c => c.path === 'ticket').length, 1)
+  delete m.ticket
+  m.advance(3600000)
+  m.exchange = () => Response.json(tokens('B'))
+  manager.tick()
+  await turn()
+  assert.match(a.row.failure, /Replacement rejected/)
+  assert.equal(vault(m.env).read()[0].accessToken, tokens().accessToken)
+  assert.ok(!a.controller.signal.aborted)
   m.bind = () => new Response(null, { status: 401 })
   await manager.discover()
   assert.ok(manager.suspended(a.row))
-  assert.equal(m.calls.filter(c => c.path === 'refreshtoken').length, 3)
 })
 
-test('restart retains target, unknown age is due immediately, expired tokens suspend', async t => {
+test('overdue legacy accounts recover from refresh rejection at startup', async t => {
   const { m, manager, a } = await seeded(t)
   manager.stop()
+  const store = vault(m.env)
+  store.read()
+  store.write([{ ...a.row, refresh: null, reason: 'Renewal rejected', next: issued + 22 * day }])
+  m.advance(8 * day)
   const restored = accounts(m.env, () => {}, () => {})
   restored.tick()
-  assert.equal(m.calls.length, 2)
-  m.advance(51000)
-  restored.tick()
   await turn()
-  assert.ok(vault(m.env).read()[0].previousMiss)
+  assert.equal(vault(m.env).read()[0].accessToken, tokens(2).accessToken)
   restored.stop()
-  const unknown = await seeded(t, { ...tokens(), expiresIn: undefined })
-  await turn()
-  assert.equal(unknown.m.calls[2].path, 'refreshtoken')
-  assert.ok(!unknown.a.row.halfway)
-  unknown.m.advance(101000)
-  assert.ok(manager.suspended(a.row))
 })
 
 for (const [label, result] of [
@@ -428,14 +444,15 @@ for (const [label, result] of [
   ['malformed', () => new Response('{')],
   ['MFA', () => Response.json({ loginType: 'tfa' })],
   ['timeout', () => { throw new DOMException('sentinel', 'TimeoutError') }]
-]) test(label + ' cannot extend expiry or replay a consumed credential', async t => {
+]) test(label + ' leaves the current session available', async t => {
   const { m, manager, a } = await seeded(t)
-  m.refreshtoken = result
+  m.exchange = result
   await manager.renew(a)
-  await manager.renew(a)
-  assert.equal(m.calls.length, 3)
-  assert.match(a.row.reason, /Sign in again/)
-  assert.equal(a.row.expires, issued + 100000)
+  manager.tick()
+  assert.equal(m.calls.length, 5)
+  assert.ok(a.row.failure)
+  assert.equal(a.row.expires, issued + 90 * day)
+  assert.equal(vault(m.env).read()[0].accessToken, tokens().accessToken)
 })
 
 test('private atomic storage preserves old file on failure and fails closed on corrupt or missing key', async t => {
@@ -509,18 +526,18 @@ test('verification retries use the replacement once and never replay its predece
   m.advance(25000)
   m.bind = () => new Response(null, { status: 503 })
   await manager.renew(a)
-  assert.equal(vault(m.env).read()[0].refresh, null)
+  assert.equal(vault(m.env).read()[0].accessToken, tokens().accessToken)
   delete m.bind
   m.advance(10000)
   await manager.renew(a)
-  assert.equal(m.calls.filter(c => c.path === 'refreshtoken').length, 1)
+  assert.equal(m.calls.filter(c => c.path === 'exchange').length, 1)
   assert.equal(vault(m.env).read()[0].accessToken, tokens(2).accessToken)
 })
 
 test('shutdown aborts auth and ignores a late response with persistent fallback', async t => {
   const { manager, m, a } = await seeded(t)
   const pending = Promise.withResolvers()
-  m.refreshtoken = () => pending.promise
+  m.exchange = () => pending.promise
   const rotation = manager.renew(a)
   manager.stop()
   assert.ok(a.controller.signal.aborted)
@@ -528,8 +545,7 @@ test('shutdown aborts auth and ignores a late response with persistent fallback'
   await rotation
   const [saved] = vault(m.env).read()
   assert.equal(saved.accessToken, tokens().accessToken)
-  assert.equal(saved.refresh, null)
-  assert.match(saved.reason, /interrupted/)
+  assert.ok(!saved.failure)
 })
 
 test('provider issue time survives restart and a different token with identical expiry fails', async t => {
@@ -538,33 +554,25 @@ test('provider issue time survives restart and a different token with identical 
   })).toString('base64url') + '.' + n
   const { manager, m, a } = await seeded(t, { ...tokens(), accessToken: token(1) })
   assert.equal(a.row.issued, issued - 3600000)
-  assert.ok(a.row.next <= a.row.issued + 21600000)
-  assert.equal(a.row.halfway, a.row.issued + 43200000)
+  assert.equal(a.row.next, a.row.issued + 7 * day + 1)
   manager.stop()
   const restored = accounts(m.env, () => {}, () => {})
   const [b] = restored.entries.values()
   assert.equal(b.row.next, a.row.next)
-  m.refreshtoken = () => Response.json({ ...tokens(2), accessToken: token(2) })
+  m.exchange = () => Response.json({ ...tokens(2), accessToken: token(2) })
   m.advance(18000000)
-  restored.tick()
-  await turn()
-  assert.match(b.row.reason, /No verified extension/)
+  await restored.renew(b)
+  assert.match(b.row.failure, /No verified extension/)
   assert.equal(b.row.accessToken, token(1))
   restored.stop()
 })
 
-test('shorter refresh lifetime, pre-send connectivity failures and refresh expiry', async t => {
-  const { m, manager, a } = await seeded(t, { ...tokens(), refreshExpiresIn: 20 })
-  assert.ok(a.row.next <= issued + 5000)
-  m.refreshtoken = () => { throw Error('network', { cause: { code: 'ECONNREFUSED' } }) }
-  m.advance(5000)
-  await manager.renew(a)
-  assert.ok(a.row.retry <= issued + 10000)
-  m.advance(16000)
+test('expired sessions suspend without sending a ticket request', async t => {
+  const { m, manager, a } = await seeded(t)
+  m.advance(91 * day)
   manager.tick()
-  assert.match(a.row.reason, /Refresh expired/)
-  assert.ok(!manager.suspended(a.row))
-  assert.equal(m.calls.filter(c => c.path === 'refreshtoken').length, 1)
+  assert.ok(manager.suspended(a.row))
+  assert.equal(m.calls.length, 2)
 })
 
 test('one regional outage leaves other accounts operating and sign-out fences pending login', async t => {
@@ -582,7 +590,7 @@ test('one regional outage leaves other accounts operating and sign-out fences pe
   await post({ ...login, region: 'cn' })
   assert.deepEqual(active, new Set([serial, second]))
   const [first] = (await post({ action: 'list' })).accounts
-  m.refreshtoken = () => new Response(null, { status: 503 })
+  m.exchange = () => new Response(null, { status: 503 })
   await post({ action: 'renew', id: first.id })
   const result = await post({ action: 'list' })
   assert.deepEqual(result.accounts[1].issues, [])

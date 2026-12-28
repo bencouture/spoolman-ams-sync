@@ -15,12 +15,11 @@ function summary(a, printers, entries) {
     if (p.owner === a && p.connected && p.nextSync && (!nextSync || p.nextSync < nextSync))
       nextSync = p.nextSync
   }
-  const { id, name, identity, region, next, expires, lastRenewal, reason, failure, missed, previousMiss, halfway, revoked } = a.row
-  const issues = [a.outage, revoked ? 'Access revoked' : expires && expires <= Date.now() ? 'Expired session' : null,
-    !halfway && 'Renewal timing unknown', missed && 'Missed half-life deadline',
-    previousMiss && 'Previous renewal was late', reason || failure]
+  const { id, name, identity, region, next, expires, lastRenewal, failure, revoked } = a.row
+  const suspended = revoked ? 'Access revoked' : expires && expires <= Date.now() ? 'Expired session' : null
+  const issues = [a.outage, suspended, failure]
   return {
-    id, name, identity, region, expires, lastRenewal, lastSync: a.lastSync, nextSync, next: reason ? null : next,
+    id, name, identity, region, expires, lastRenewal, lastSync: a.lastSync, nextSync, next: suspended ? null : next,
     state: a.renewing ? 'renewing' : a.state, issues: issues.filter(Boolean),
     printers: (a.info?.ids || []).map(serial => {
       const p = printers.get(serial)

@@ -76,7 +76,7 @@ Check your email and enter the code within five minutes. If you used a mainland 
 
 Look for **Connected** next to your printer’s serial number. Match a slot’s color to a roll in your AMS, then open Spoolman and look for that spool. You don’t need to start a print.
 
-Click **Lock** or close the tab. Sync keeps running. The app tries to renew your Bambu session automatically. If Bambu declines the request, use **Sign in again** on the account card.
+Click **Lock** or close the tab. Sync keeps running. The app checks managed sessions at startup and daily. Once a token is older than seven days, it requests a new session using a Bambu sign-in ticket. It verifies the same account, reads the printer list and checks for a later expiry before replacing the saved token. The app discards the previous token locally without revoking it at Bambu. If renewal fails, sync keeps using the current session while valid and retries the next day or later if rate limited. Use **Renew now** to try manually.
 
 ## What happens when you swap rolls?
 
@@ -160,7 +160,7 @@ The Alpine Linux image runs as user ID 99 and group ID 100 by default on x86-64 
 
 The version lives in `package.json` and `package-lock.json`. Update it with `npm version <version> --no-git-tag-version`, and move the relevant [changelog](CHANGELOG.md) entries into a dated release section when releasing. Use a new version for each release.
 
-The app uses unofficial Bambu Cloud endpoints that can change. The tests simulate token renewal. Live renewal still needs verification in both regions.
+The app uses unofficial Bambu Cloud endpoints that can change. Two consecutive ticket exchanges succeeded with a Global account. Mainland China renewal remains unverified.
 
 <details>
 <summary>Run the checks or collect metrics</summary>

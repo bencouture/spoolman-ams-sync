@@ -12,11 +12,26 @@ export function authFailure(error) {
     retryAfterMs: error.retry ? Math.max(0, error.retry - Date.now()) : undefined, ...error.details }
 }
 
+export function providerError(data, body = {}) {
+  const fields = {}
+  for (const key of ['code', 'error', 'message']) {
+    const value = data?.[key]
+    if (typeof value === 'number') fields[key] = value
+    if (typeof value !== 'string' || !value) continue
+    let safe = value
+    for (const input of Object.values(body)) {
+      if (typeof input === 'string' && input) safe = safe.replaceAll(input, '[redacted]')
+    }
+    fields[key] = safe.replace(/[\w.+-]+@[\w.-]+|[A-Za-z0-9_./+=-]{32,}/g, '[redacted]').slice(0, 300)
+  }
+  return fields
+}
+
 async function request(region, signal, path, body, headers = {}, site = false, logFallback) {
   const domain = region === 'cn' ? 'bambulab.cn' : 'bambulab.com'
   const base = site ? 'https://' + domain + '/api/' : 'https://api.' + domain + '/v1/'
   const started = performance.now()
-  const details = { region, endpoint: base + path, method: body ? 'POST' : 'GET' }
+  const details = { region, endpoint: base + path.replace(/\/ticket\/.+$/, '/ticket/[redacted]'), method: body ? 'POST' : 'GET' }
   try {
     const response = await fetch(base + path, {
       method: body ? 'POST' : 'GET', body: JSON.stringify(body),
@@ -31,9 +46,9 @@ async function request(region, signal, path, body, headers = {}, site = false, l
     const challenged = response.headers.get('cf-mitigated') === 'challenge'
     if (challenged) details.cloudflareChallenge = true
     if (!response.ok) {
-      const missingCookie = !challenged && path === 'sign-in/tfa' && status === 403 &&
-        (await response.text()).includes('missing_cookie')
-      if (!response.bodyUsed) await response.body?.cancel()
+      const text = await response.text().catch(() => '')
+      const missingCookie = !challenged && path === 'sign-in/tfa' && status === 403 && text.includes('missing_cookie')
+      try { details.provider = providerError(JSON.parse(text), body) } catch {}
       if (site && challenged)
         throw new CloudError('Bambu verification blocked by a Cloudflare challenge.', status)
       if (missingCookie || (path === 'csrf' && [400, 403, 404].includes(status))) {
@@ -54,9 +69,13 @@ async function request(region, signal, path, body, headers = {}, site = false, l
     }
     if (status === 204) return {}
     const bodyText = await response.text()
-    if (path === 'user-service/user/sendemail/code' && status === 200 && !challenged && !bodyText.trim()) return {}
+    if ((path === 'user-service/user/sendemail/code' || path.startsWith('user-service/my/ticket/')) && status === 200 && !challenged && !bodyText.trim()) return {}
     const data = JSON.parse(bodyText)
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SyntaxError()
+    if (data.error) {
+      details.provider = providerError(data, body)
+      throw new CloudError('Bambu Cloud returned an error', status)
+    }
     return data
   } catch (error) {
     if (error instanceof CloudError) {
@@ -69,12 +88,20 @@ async function request(region, signal, path, body, headers = {}, site = false, l
     const code = error.cause?.code
     if (typeof code === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+|ERR_[A-Z_]+|CERT_[A-Z_]+)$/.test(code))
       details.networkCode = code
-    failure.beforeSend = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.cause?.code)
     throw failure
   } finally {
     details.elapsedMs = Math.round(performance.now() - started)
     if (details.reason) logFallback?.(details)
   }
+}
+
+export async function renewSession(region, signal, accessToken) {
+  const headers = { Authorization: 'Bearer ' + accessToken }
+  const { ticket } = await request(region, signal, 'user-service/user/ticket', undefined, headers)
+  if (typeof ticket !== 'string' || !/^[A-Za-z0-9]{4,32}$/.test(ticket))
+    throw new CloudError('Invalid sign-in ticket', 400)
+  await request(region, signal, 'user-service/my/ticket/' + ticket, { ticket }, headers)
+  return request(region, signal, 'user-service/user/ticket/' + ticket, { ticket })
 }
 
 export function auth(region, signal, action, body) {
