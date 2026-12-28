@@ -16,7 +16,7 @@ Move a roll to another slot or printer and it keeps the same Spoolman record. Th
 
 You’ll need Docker, a running Spoolman server, and a printer linked to your Bambu account. Enable RFID reading and **Update remaining capacity** on the printer.
 
-Run this on the computer where you’ll open the browser. Replace `http://192.168.1.10:8000` with the address Docker can use to reach Spoolman. Leave off `/api/v1`. If Spoolman runs on the same computer, use its LAN address because `localhost` inside the container points to the container itself.
+Run this on the computer where you’ll open the browser. Replace `http://192.168.1.10:8000` with the address Docker can use to reach Spoolman. The app assumes HTTP if you omit the scheme; include `https://` for HTTPS. Leave off `/api/v1`. If Spoolman runs on the same computer, use its LAN address because `localhost` inside the container points to the container itself.
 
 ```sh
 docker run -d --name spoolman-ams-sync --restart unless-stopped \

@@ -168,9 +168,11 @@ export function start(env, dial = printer) {
   if (env.BAMBU_REGION && !['cn', 'global'].includes(env.BAMBU_REGION)) throw Error('Invalid region')
   const managed = !!env.ADMIN_ORIGIN
   if (managed && token) throw Error('Choose managed or static credentials')
-  const sync = inventory(env.SPOOLMAN_URL, controller.signal, managed || !!token)
+  const spoolmanUrl = typeof env.SPOOLMAN_URL === 'string' && !env.SPOOLMAN_URL.includes('://')
+    ? 'http://' + env.SPOOLMAN_URL : env.SPOOLMAN_URL
+  const sync = inventory(spoolmanUrl, controller.signal, managed || !!token)
   const spoolman = { discovered: false, connected: false, created: 0, grams: 0 }
-  const hostname = new URL(env.SPOOLMAN_URL).hostname.replace(/^\[|\]$/g, '')
+  const hostname = new URL(spoolmanUrl).hostname.replace(/^\[|\]$/g, '')
   let totals, monitor
   async function checkSpoolman() {
     let status = ''

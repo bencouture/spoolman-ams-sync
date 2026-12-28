@@ -180,7 +180,7 @@ test('TLS MQTT subscription, startup snapshot, two AMS units, metrics and shutdo
   broker.listen(0, host)
   await once(broker, 'listening')
   t.after(() => broker.close())
-  const app = start({ SPOOLMAN_URL: db.url, BAMBU_HOST: host, BAMBU_ACCESS_CODE: 'test-code', METRICS_PORT: 0 },
+  const app = start({ SPOOLMAN_URL: db.url.replace('http://', ''), BAMBU_HOST: host, BAMBU_ACCESS_CODE: 'test-code', METRICS_PORT: 0 },
     (...args) => printer(...args, { ca: cert, port: broker.address().port }))
   t.after(() => app.stop())
   for (let i = 0; i < 100 && db.spool.length < 2; i++) await delay(40)
@@ -268,7 +268,7 @@ test('discovery deduplicates advertisements and recovers from an outage', async 
 })
 
 test('bad startup configuration fails without printing credentials', async () => {
-  const child = spawn(process.execPath, ['main.js'], { env: { SPOOLMAN_URL: 'bad-secret' } })
+  const child = spawn(process.execPath, ['main.js'], { env: { SPOOLMAN_URL: 'file://bad-secret' } })
   let message = ''
   child.stderr.on('data', chunk => { message += chunk })
   assert.equal((await once(child, 'exit'))[0], 1)
