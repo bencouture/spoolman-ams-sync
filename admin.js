@@ -25,6 +25,7 @@ function summary(a, printers, entries) {
     printers: (a.info?.ids || []).map(serial => {
       const p = printers.get(serial)
       return { serial, connected: !!p?.connected, missing: !!p?.missing,
+        printState: p?.printState, activeTray: p?.activeTray,
         issues: p ? [...p.issues.values()] : [],
         ams: p ? [...p.units].sort(([a], [b]) => a - b).map(([id, slots]) =>
           [id, slots.map(slot => {

@@ -156,6 +156,15 @@ test('dashboard tracks Spoolman connectivity and retains successful sync totals'
   cloud.slots({ ams: [{ id: '0', tray: [{ id: '0', tray_type: 'PLA', tray_color: '123456FF' }] }] })
   assert.equal((await change).accounts[0].printers[0].ams[0][1][0].color, '123456')
   cloud.status(true)
+  cloud.report({ gcode_state: 'RUNNING', ams: { tray_now: '0' } })
+  cloud.report({ ams: {} })
+  let printer = (await post({ action: 'list' })).accounts[0].printers[0]
+  assert.equal(printer.printState, 'RUNNING')
+  assert.equal(printer.activeTray, '0')
+  cloud.report({ gcode_state: 'IDLE', ams: { tray_now: '255' } })
+  printer = (await post({ action: 'list' })).accounts[0].printers[0]
+  assert.equal(printer.printState, 'IDLE')
+  assert.equal(printer.activeTray, '255')
   cloud.nextSync(issued + 60000)
   let latest
   socket.on('message', data => { latest = JSON.parse(data) })

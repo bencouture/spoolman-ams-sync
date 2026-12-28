@@ -126,6 +126,7 @@ export function printer(host, serial, code, receive, tls = {}, cloud) {
       const data = JSON.parse(payload)?.print
       if (Number.isInteger(data?.home_flag)) flags = data.home_flag
       if (!data) return
+      cloud?.report?.(data)
       cloud?.slots?.(data.ams)
       const entries = []
       for (const unit of Array.isArray(data.ams?.ams) ? data.ams.ams : []) {
@@ -293,12 +294,19 @@ export function start(env, dial = printer) {
           if (up) p.issues.delete('connection')
           if (!up) {
             p.nextSync = undefined
+            p.printState = undefined
+            p.activeTray = undefined
             p.units.clear()
             if (!p.issues.has('connection')) p.issues.set('connection', 'Printer disconnected. Check its power and network.')
           }
           web?.publish()
         },
         nextSync: time => { p.nextSync = time; web?.publish() },
+        report: data => {
+          if (typeof data.gcode_state === 'string') p.printState = data.gcode_state
+          if (data.ams?.tray_now != null) p.activeTray = String(data.ams.tray_now)
+          web?.publish()
+        },
         slots: ams => {
           if (!ams) return
           updateSlots(p.units, ams)

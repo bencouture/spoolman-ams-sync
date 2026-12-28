@@ -109,13 +109,25 @@ function updatePrinters(container, a) {
   for (const p of a.printers) {
     const status = [p.serial, p.connected ? 'Connected' : 'Disconnected',
       p.shared && (p.owner ? 'Shared · tracking here' : 'Shared')].filter(Boolean).join(' · ')
-    if (!p.ams.length) add('p', status)
+    add('p', status)
+    if (p.connected) {
+      const states = { RUNNING: 'Print in progress', PREPARE: 'Preparing to print', PAUSE: 'Print paused',
+        IDLE: 'Printer idle', FINISH: 'Print finished', FAILED: 'Print failed' }
+      add('p', states[p.printState] || 'Print status unknown')
+      const tray = Number(p.activeTray)
+      const valid = p.activeTray != null && Number.isInteger(tray) && tray >= 0 && tray < 24
+      const unit = tray < 16 ? Math.floor(tray / 4) : 128 + tray - 16
+      const index = tray < 16 ? tray % 4 : 0
+      const slot = valid && p.ams.find(([id]) => id === unit)?.[1][index]
+      const location = unit >= 128 ? 'AMS HT ' + (unit - 127) : 'AMS ' + (unit + 1) + ', slot ' + (index + 1)
+      add('p', valid ? 'Loaded filament: ' + (slot?.name || 'Unknown') + ' · ' + location :
+        p.activeTray === '255' ? 'No filament loaded' : p.activeTray === '254' ? 'Loaded filament: external spool' : 'Loaded filament unknown')
+    }
     for (const issue of p.issues) add('p', issue).className = 'warning'
     if (p.missing) add('p', 'Task weights unavailable. Check that the print was sent through Bambu Cloud with AMS mappings.').className = 'warning'
     if (p.connected && !p.ams.length) add('p', 'No AMS detected')
     for (const [id, slots, lastSync, nextSync] of p.ams) {
       const heading = add('h3', id >= 128 ? 'AMS HT ' + (id - 127) : 'AMS ' + (id + 1))
-      add('span', ' · ' + status, heading).className = 'printer-status'
       const times = add('dl', '')
       times.className = 'sync-times'
       for (const [label, time] of [['AMS last synced', lastSync], ['AMS next sync', nextSync]]) {
